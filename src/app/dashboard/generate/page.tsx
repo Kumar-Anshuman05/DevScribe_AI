@@ -4,6 +4,13 @@ import React, { useState } from "react";
 import { useRouter } from "next/navigation";
 import { Card, Button, Badge } from "@/components/ui";
 import { Sparkles, Loader2, ArrowRight, BookOpen, Code2, AlertCircle } from "lucide-react";
+import {
+  PRIMARY_LANGUAGE_OPTIONS,
+  PRIMARY_LANGUAGE_PLACEHOLDER,
+  FRAMEWORKS_PLACEHOLDER,
+  validateGenerationFormInput,
+  buildGenerationJobPayload,
+} from "@/lib/forms/generationForm";
 
 export default function GenerateStudioPage() {
   const router = useRouter();
@@ -16,24 +23,33 @@ export default function GenerateStudioPage() {
   const [targetAudience, setTargetAudience] = useState("Intermediate");
   const [tone, setTone] = useState<"DIDACTIC" | "CONVERSATIONAL" | "ENTERPRISE_ARCHITECTURAL">("DIDACTIC");
   const [targetWordCount, setTargetWordCount] = useState(2500);
-  const [primaryLanguage, setPrimaryLanguage] = useState("TypeScript");
-  const [frameworksInput, setFrameworksInput] = useState("Next.js, Prisma, Tailwind CSS");
+  const [primaryLanguage, setPrimaryLanguage] = useState("");
+  const [frameworksInput, setFrameworksInput] = useState("");
   const [additionalGuidelines, setAdditionalGuidelines] = useState("");
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!topic.trim()) {
-      setErrorMessage("Please specify a technical topic.");
+    const formValues = {
+      topic,
+      contentType,
+      targetAudience,
+      tone,
+      targetWordCount,
+      primaryLanguage,
+      frameworksInput,
+      additionalGuidelines,
+    };
+
+    const validationError = validateGenerationFormInput(formValues);
+    if (validationError) {
+      setErrorMessage(validationError);
       return;
     }
 
     setIsSubmitting(true);
     setErrorMessage(null);
 
-    const frameworks = frameworksInput
-      .split(",")
-      .map((f) => f.trim())
-      .filter(Boolean);
+    const payload = buildGenerationJobPayload(formValues);
 
     // Generate unique client idempotency key
     const idempotencyKey = `idemp_${crypto.randomUUID()}`;
@@ -45,16 +61,7 @@ export default function GenerateStudioPage() {
           "Content-Type": "application/json",
           "Idempotency-Key": idempotencyKey,
         },
-        body: JSON.stringify({
-          topic,
-          contentType,
-          targetAudience,
-          tone,
-          targetWordCount: Number(targetWordCount),
-          primaryLanguage,
-          frameworks,
-          additionalGuidelines: additionalGuidelines || undefined,
-        }),
+        body: JSON.stringify(payload),
       });
 
       const data = await response.json();
@@ -171,23 +178,36 @@ export default function GenerateStudioPage() {
           {/* Primary Language & Frameworks */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="space-y-2">
-              <label className="text-sm font-semibold">Primary Programming Language</label>
-              <input
-                type="text"
+              <label htmlFor="primary-language" className="text-sm font-semibold">
+                Primary Programming Language
+              </label>
+              <select
+                id="primary-language"
+                name="primaryLanguage"
                 value={primaryLanguage}
                 onChange={(e) => setPrimaryLanguage(e.target.value)}
-                placeholder="e.g. TypeScript, Python, Rust, Go"
-                className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
-              />
+                className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-ring"
+              >
+                <option value="">{PRIMARY_LANGUAGE_PLACEHOLDER}</option>
+                {PRIMARY_LANGUAGE_OPTIONS.map((language) => (
+                  <option key={language} value={language}>
+                    {language}
+                  </option>
+                ))}
+              </select>
             </div>
 
             <div className="space-y-2">
-              <label className="text-sm font-semibold">Frameworks / Libraries (comma-separated)</label>
+              <label htmlFor="frameworks-input" className="text-sm font-semibold">
+                Frameworks / Libraries (comma-separated)
+              </label>
               <input
+                id="frameworks-input"
+                name="frameworks"
                 type="text"
                 value={frameworksInput}
                 onChange={(e) => setFrameworksInput(e.target.value)}
-                placeholder="e.g. tokio, axum, serde"
+                placeholder={FRAMEWORKS_PLACEHOLDER}
                 className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
               />
             </div>
