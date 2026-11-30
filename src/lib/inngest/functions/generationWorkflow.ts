@@ -2,6 +2,7 @@ import { inngest } from "../client";
 import { NonRetriableError } from "inngest";
 import prisma from "@/lib/prisma";
 import { createDevScribeAgentGraph } from "@/lib/agents/graph";
+import { runWithPipelineWaitBudget } from "@/lib/groq/config";
 import { INITIAL_JOB_PROGRESS } from "@/lib/agents/progress";
 import { recordSupervisorStart } from "@/lib/agents/telemetry";
 import { processPendingWebhookDeliveries } from "@/lib/webhooks/dispatcher";
@@ -385,9 +386,11 @@ export const generationWorkflow = inngest.createFunction(
         status: "RESEARCHING" as const,
       };
 
-      const finalState = await graph.invoke(initialState, {
-        configurable: { thread_id: currentJob.threadId || threadId },
-      });
+      const finalState = await runWithPipelineWaitBudget(() =>
+        graph.invoke(initialState, {
+          configurable: { thread_id: currentJob.threadId || threadId },
+        })
+      );
 
       return finalState;
     });

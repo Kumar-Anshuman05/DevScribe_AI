@@ -7,7 +7,11 @@ import { contentWriterAgentNode } from "./writer";
 import { validateArticleCode } from "./codeValidator";
 import { qualityReviewerAgentNode } from "./reviewer";
 import { getSafeCheckpointer } from "./checkpointer";
-import { runWithLlmTelemetryCollector } from "../groq/config";
+import {
+  getActivePipelineWaitBudget,
+  runWithLlmTelemetryCollector,
+  runWithPipelineWaitBudget,
+} from "../groq/config";
 import { resolveAgentModelPolicy } from "../groq/models";
 import type { InstrumentedNodeKey } from "./progress";
 import {
@@ -238,5 +242,17 @@ export async function createDevScribeAgentGraph(options?: {
 
   // Enforce durable PostgreSQL checkpointer unconditionally
   const checkpointer = options?.checkpointer ?? (await getSafeCheckpointer());
-  return workflow.compile({ checkpointer });
+  const compiled = workflow.compile({ checkpointer });
+
+  // Scope one shared 120s rate-limit wait budget to each full workflow invocation
+  // (reusing an outer budget if already active, and never resetting across revision loops)
+  const originalInvoke = compiled.invoke.bind(compiled);
+  compiled.invoke = ((input: any, config?: any) => {
+    if (getActivePipelineWaitBudget()) {
+      return originalInvoke(input, config);
+    }
+    return runWithPipelineWaitBudget(() => originalInvoke(input, config));
+  }) as typeof compiled.invoke;
+
+  return compiled;
 }

@@ -10,6 +10,8 @@ import {
   DEFAULT_TOTAL_WAIT_BUDGET_MS,
   GroqModelRateLimiter,
   type HeaderLike,
+  PIPELINE_MAX_WAIT_BUDGET_MS,
+  PipelineWaitBudget,
   estimateMessagesTokens,
   resolveRetryAfterWaitMs,
   sharedGroqRateLimiter,
@@ -58,10 +60,28 @@ export interface GroqCallTelemetry {
   latencyMs: number;
   retryCount: number;
   rateLimitErrors: number;
+  waitBudgetUsedMs?: number;
+  waitBudgetRemainingMs?: number;
   error?: string;
 }
 
 const llmTelemetryStorage = new AsyncLocalStorage<GroqCallTelemetry[]>();
+const pipelineWaitBudgetStorage = new AsyncLocalStorage<PipelineWaitBudget>();
+
+export function getActivePipelineWaitBudget(): PipelineWaitBudget | undefined {
+  return pipelineWaitBudgetStorage.getStore();
+}
+
+/**
+ * Executes fn inside a single shared PipelineWaitBudget across all agent calls
+ * and revision loops within one generation workflow execution.
+ */
+export async function runWithPipelineWaitBudget<T>(
+  fn: () => Promise<T>,
+  budget: PipelineWaitBudget = new PipelineWaitBudget(PIPELINE_MAX_WAIT_BUDGET_MS)
+): Promise<T> {
+  return pipelineWaitBudgetStorage.run(budget, fn);
+}
 
 /**
  * Runs an async operation within an isolated LLM telemetry collector so node instrumentation
@@ -102,6 +122,12 @@ function recordUsageTelemetry(telemetry: GroqCallTelemetry): void {
       latencyMs: telemetry.latencyMs,
       retryCount: telemetry.retryCount,
       rateLimitErrors: telemetry.rateLimitErrors,
+      ...(typeof telemetry.waitBudgetUsedMs === "number"
+        ? { waitBudgetUsedMs: telemetry.waitBudgetUsedMs }
+        : {}),
+      ...(typeof telemetry.waitBudgetRemainingMs === "number"
+        ? { waitBudgetRemainingMs: telemetry.waitBudgetRemainingMs }
+        : {}),
       ...(telemetry.error ? { error: telemetry.error } : {}),
     })}`
   );
@@ -135,6 +161,7 @@ export interface GroqAgentExecutionOptions {
   timeoutMs?: number;
   maxAttemptsPerModel?: number;
   maxTotalWaitMs?: number;
+  waitBudget?: PipelineWaitBudget;
   allowFallback?: boolean;
   envSource?: Record<string, string | undefined>;
   rateLimiter?: GroqModelRateLimiter;
@@ -293,7 +320,40 @@ export async function executeGroqForAgent(
   const maxAttemptsPerModel = options.maxAttemptsPerModel ?? 2;
   const requestName = options.requestName || `${role}_completion`;
 
-  let remainingWaitBudgetMs = options.maxTotalWaitMs ?? DEFAULT_TOTAL_WAIT_BUDGET_MS;
+  const sharedBudget = options.waitBudget ?? getActivePipelineWaitBudget();
+  const localCapBudget =
+    options.maxTotalWaitMs !== undefined
+      ? new PipelineWaitBudget(options.maxTotalWaitMs)
+      : sharedBudget
+      ? null
+      : new PipelineWaitBudget(DEFAULT_TOTAL_WAIT_BUDGET_MS);
+
+  const getRemainingWaitMs = (): number => {
+    if (sharedBudget && localCapBudget) {
+      return Math.min(sharedBudget.getRemainingMs(), localCapBudget.getRemainingMs());
+    }
+    if (sharedBudget) {
+      return sharedBudget.getRemainingMs();
+    }
+    return localCapBudget!.getRemainingMs();
+  };
+
+  const consumeWaitMs = (ms: number): void => {
+    if (sharedBudget) {
+      sharedBudget.consume(ms);
+    }
+    if (localCapBudget) {
+      localCapBudget.consume(ms);
+    }
+  };
+
+  const getUsedWaitMs = (): number => {
+    if (sharedBudget) {
+      return sharedBudget.getUsedMs();
+    }
+    return localCapBudget!.getUsedMs();
+  };
+
   const overallStart = Date.now();
   const attemptedModels = new Set<string>();
   const fallbackAttempts: string[] = [];
@@ -319,21 +379,27 @@ export async function executeGroqForAgent(
       estimateMessagesTokens(params.messages as Array<{ content?: unknown }>) + maxTokens;
 
     const outcome = await rateLimiter.runSerialized(model, async () => {
+      const remainingBeforePacing = getRemainingWaitMs();
       const pacing = await rateLimiter.waitForCapacity(
         model,
         estimatedRequiredTokens,
-        remainingWaitBudgetMs
+        remainingBeforePacing
       );
       if (!pacing.canProceed) {
+        console.warn(
+          `[Groq Rate Limit] role=${role} op=${requestName} model=${model} pre-flight wait (${pacing.neededWaitMs}ms) exceeds remaining wait budget (${remainingBeforePacing}ms). Skipping wait to fallback.`
+        );
         return {
           ok: false as const,
           error: new Error(
-            `GROQ_RATE_LIMIT_BUDGET_EXCEEDED: Model ${model} requires ${pacing.neededWaitMs}ms reset exceeding remaining wait budget (${remainingWaitBudgetMs}ms).`
+            `GROQ_RATE_LIMIT_BUDGET_EXCEEDED: Model ${model} requires ${pacing.neededWaitMs}ms reset exceeding remaining wait budget (${remainingBeforePacing}ms).`
           ),
           skipToFallback: true,
         };
       }
-      remainingWaitBudgetMs = Math.max(0, remainingWaitBudgetMs - pacing.waitedMs);
+      if (pacing.waitedMs > 0) {
+        consumeWaitMs(pacing.waitedMs);
+      }
 
       for (let attempt = 1; attempt <= maxAttemptsPerModel; attempt++) {
         const attemptStart = Date.now();
@@ -367,6 +433,8 @@ export async function executeGroqForAgent(
             latencyMs,
             retryCount,
             rateLimitErrors,
+            waitBudgetUsedMs: getUsedWaitMs(),
+            waitBudgetRemainingMs: getRemainingWaitMs(),
           };
 
           recordUsageTelemetry(telemetry);
@@ -409,15 +477,22 @@ export async function executeGroqForAgent(
               err?.message,
               attempt
             );
+            const remainingBudgetMs = getRemainingWaitMs();
 
-            if (attempt < maxAttemptsPerModel && waitMs <= remainingWaitBudgetMs) {
-              remainingWaitBudgetMs -= waitMs;
+            if (attempt < maxAttemptsPerModel && waitMs <= remainingBudgetMs) {
+              consumeWaitMs(waitMs);
               retryCount += 1;
               console.warn(
-                `[Groq Rate Limit] role=${role} op=${requestName} model=${model} waiting ${waitMs}ms before retry (${attempt}/${maxAttemptsPerModel}).`
+                `[Groq Rate Limit] role=${role} op=${requestName} model=${model} waiting ${waitMs}ms before retry (${attempt}/${maxAttemptsPerModel}, remainingWaitBudget=${getRemainingWaitMs()}ms).`
               );
               await sleep(waitMs);
               continue;
+            }
+
+            if (waitMs > remainingBudgetMs) {
+              console.warn(
+                `[Groq Rate Limit] role=${role} op=${requestName} model=${model} required wait (${waitMs}ms) exceeds remaining wait budget (${remainingBudgetMs}ms). Skipping wait to fallback.`
+              );
             }
             return { ok: false as const, error: err, skipToFallback: true };
           }
@@ -428,8 +503,8 @@ export async function executeGroqForAgent(
 
           // Transient 5xx / timeout / network error: brief bounded retry if budget allows
           const transientBackoffMs = 1_500;
-          if (attempt < maxAttemptsPerModel && transientBackoffMs <= remainingWaitBudgetMs) {
-            remainingWaitBudgetMs -= transientBackoffMs;
+          if (attempt < maxAttemptsPerModel && transientBackoffMs <= getRemainingWaitMs()) {
+            consumeWaitMs(transientBackoffMs);
             retryCount += 1;
             await sleep(transientBackoffMs);
             continue;
@@ -473,6 +548,8 @@ export async function executeGroqForAgent(
         latencyMs: Date.now() - overallStart,
         retryCount,
         rateLimitErrors,
+        waitBudgetUsedMs: getUsedWaitMs(),
+        waitBudgetRemainingMs: getRemainingWaitMs(),
         error: lastError?.message || String(lastError),
       });
       throw lastError;
@@ -492,6 +569,8 @@ export async function executeGroqForAgent(
     latencyMs: Date.now() - overallStart,
     retryCount,
     rateLimitErrors,
+    waitBudgetUsedMs: getUsedWaitMs(),
+    waitBudgetRemainingMs: getRemainingWaitMs(),
     error: lastError?.message || "All configured Groq model candidates failed",
   });
 
@@ -701,6 +780,8 @@ export interface CallGroqJsonOptions {
 
 export interface CallGroqAgentJsonOptions extends Omit<CallGroqJsonOptions, "model"> {
   model?: string;
+  waitBudget?: PipelineWaitBudget;
+  maxTotalWaitMs?: number;
   allowFallback?: boolean;
   envSource?: Record<string, string | undefined>;
   rateLimiter?: GroqModelRateLimiter;
@@ -793,6 +874,8 @@ export async function callGroqAgentJson(
         {
           requestName: opName,
           timeoutMs,
+          waitBudget: options.waitBudget,
+          maxTotalWaitMs: options.maxTotalWaitMs,
           allowFallback: options.allowFallback,
           envSource: options.envSource,
           rateLimiter: options.rateLimiter,

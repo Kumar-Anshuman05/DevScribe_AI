@@ -1,7 +1,45 @@
 export const DEFAULT_TPM_LIMIT = 8_000;
 export const MAX_RATE_LIMIT_WAIT_MS = 45_000;
 export const DEFAULT_TOTAL_WAIT_BUDGET_MS = 65_000;
+export const PIPELINE_MAX_WAIT_BUDGET_MS = 120_000; // 120s cumulative wait cap per generation pipeline
 const DEFAULT_FALLBACK_BACKOFF_MS = 12_000;
+
+/**
+ * Tracks cumulative rate-limit and transient backoff sleep time across an entire
+ * multi-agent pipeline execution (including all revision loops).
+ */
+export class PipelineWaitBudget {
+  private readonly maxBudgetMs: number;
+  private usedMs = 0;
+
+  constructor(maxBudgetMs = PIPELINE_MAX_WAIT_BUDGET_MS) {
+    this.maxBudgetMs = Math.max(0, Math.floor(maxBudgetMs));
+  }
+
+  getMaxBudgetMs(): number {
+    return this.maxBudgetMs;
+  }
+
+  getUsedMs(): number {
+    return this.usedMs;
+  }
+
+  getRemainingMs(): number {
+    return Math.max(0, this.maxBudgetMs - this.usedMs);
+  }
+
+  canConsume(ms: number): boolean {
+    if (ms <= 0) return true;
+    return ms <= this.getRemainingMs();
+  }
+
+  consume(ms: number): number {
+    if (ms > 0) {
+      this.usedMs = Math.min(this.maxBudgetMs, this.usedMs + Math.ceil(ms));
+    }
+    return this.getRemainingMs();
+  }
+}
 
 export type HeaderLike =
   | Headers
@@ -220,8 +258,13 @@ export class GroqModelRateLimiter {
       snapshot.resetTokensMs !== null ? ts + snapshot.resetTokensMs : prev?.tokenResetAtMs ?? 0;
     const requestResetAtMs =
       snapshot.resetRequestsMs !== null ? ts + snapshot.resetRequestsMs : prev?.requestResetAtMs ?? 0;
+    // Clear prior 429 cooldown when a successful response completes without retry-after
     const cooldownUntilMs =
-      snapshot.retryAfterMs !== null ? ts + snapshot.retryAfterMs : prev?.cooldownUntilMs ?? 0;
+      snapshot.retryAfterMs !== null
+        ? ts + snapshot.retryAfterMs
+        : errorMessage
+        ? prev?.cooldownUntilMs ?? 0
+        : 0;
 
     this.states.set(model, {
       remainingTokens: snapshot.remainingTokens ?? prev?.remainingTokens ?? null,
