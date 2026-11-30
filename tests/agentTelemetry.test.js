@@ -793,6 +793,7 @@ test("PostgreSQL End-to-End Integration: LangGraph pipeline + real Postgres tele
     assert.strictEqual(derived.effectiveRevisionCount, 0);
     assert.ok(derived.agents.every((a) => a.status === "Completed"));
   } finally {
+    await prisma.outboxEvent.deleteMany({ where: { aggregateId: jobId } }).catch(() => {});
     await prisma.generationJob.delete({ where: { id: jobId } }).catch(() => {});
     await prisma.user.delete({ where: { id: userId } }).catch(() => {});
   }

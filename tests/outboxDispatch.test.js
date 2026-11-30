@@ -9,7 +9,6 @@ let computeOutboxBackoffSeconds;
 let OUTBOX_MAX_ATTEMPTS;
 let persistCompletedJobArticle;
 let handleJobFailure;
-let processWithIdempotency;
 
 test.before(async () => {
   const prismaMod = await import("@/lib/prisma");
@@ -24,9 +23,6 @@ test.before(async () => {
   const workflowMod = await import("@/lib/inngest/functions/generationWorkflow");
   persistCompletedJobArticle = workflowMod.persistCompletedJobArticle;
   handleJobFailure = workflowMod.handleJobFailure;
-
-  const idempMod = await import("@/lib/idempotency/guard");
-  processWithIdempotency = idempMod.processWithIdempotency;
 });
 
 test("Outbox Backoff Strategy: Computes bounded exponential backoff in seconds", () => {
@@ -195,53 +191,79 @@ test("Outbox Unit Tests: Duplicate replay skips sendEvent when already DISPATCHE
   assert.strictEqual(sendCount, 0);
 });
 
-test("PostgreSQL Integration: Job creation, awaited dispatch, backoff recovery, concurrent worker claiming, and idempotent article creation", async () => {
-  const testUserId = crypto.randomUUID();
-  const testEmail = `outbox-test-${Date.now()}@example.com`;
-  const createdJobIds = [];
+class RollbackTestTransaction extends Error {
+  constructor() {
+    super("ROLLBACK_TEST_TRANSACTION");
+  }
+}
 
-  await prisma.user.create({
-    data: { id: testUserId, email: testEmail },
-  });
-
+/**
+ * Runs a PostgreSQL test callback inside an isolated uncommitted transaction that is
+ * unconditionally rolled back at completion. Uncommitted rows are invisible to the
+ * production Vercel recovery cron and parallel tests under PostgreSQL MVCC.
+ */
+async function withRollbackTxDb(fn) {
   try {
-    // 1. Create Job + Outbox via real processWithIdempotency transaction
-    const idempKey = `idemp-outbox-${Date.now()}`;
-    const body = { topic: "Outbox PostgreSQL Integration", contentType: "TUTORIAL" };
+    await prisma.$transaction(
+      async (tx) => {
+        const txDb = {
+          $queryRaw: tx.$queryRaw.bind(tx),
+          $executeRaw: tx.$executeRaw.bind(tx),
+          outboxEvent: tx.outboxEvent,
+          generationJob: tx.generationJob,
+          generationEvent: tx.generationEvent,
+          user: tx.user,
+        };
+        await fn(txDb, tx);
+        throw new RollbackTestTransaction();
+      },
+      { maxWait: 20000, timeout: 120000 }
+    );
+  } catch (err) {
+    if (err instanceof RollbackTestTransaction) {
+      return;
+    }
+    throw err;
+  }
+}
 
-    const idempRes = await processWithIdempotency(testUserId, idempKey, body, async (tx) => {
-      const jobId = crypto.randomUUID();
-      createdJobIds.push(jobId);
-      const job = await tx.generationJob.create({
-        data: {
-          id: jobId,
-          userId: testUserId,
-          threadId: `th_${crypto.randomBytes(6).toString("hex")}`,
-          topic: body.topic,
-          contentType: "TUTORIAL",
-          status: "QUEUED",
-          progress: 0,
-        },
-      });
-      await tx.outboxEvent.create({
-        data: {
-          aggregateType: "GenerationJob",
-          aggregateId: job.id,
-          eventType: "job.created",
-          payload: { jobId: job.id, threadId: job.threadId, userId: testUserId, topic: job.topic },
-          status: "PENDING",
-        },
-      });
-      return { statusCode: 202, payload: { success: true, data: { jobId: job.id } } };
+test("PostgreSQL Integration (Isolated Rollback Tx): Backoff recovery, duplicate replay, active lease protection, concurrent reclaim, and crash exhaustion", async () => {
+  await withRollbackTxDb(async (txDb, tx) => {
+    const testUserId = crypto.randomUUID();
+    const testEmail = `outbox-tx-${Date.now()}-${crypto.randomBytes(4).toString("hex")}@example.com`;
+
+    await tx.user.create({
+      data: { id: testUserId, email: testEmail },
     });
 
-    const jobId1 = idempRes.payload.data.jobId;
-    const sentEvents = [];
+    // --- Part A: PENDING outbox dispatch failure -> backoff -> cron recovery -> duplicate replay ---
+    const jobId1 = crypto.randomUUID();
+    await tx.generationJob.create({
+      data: {
+        id: jobId1,
+        userId: testUserId,
+        threadId: `th_${crypto.randomBytes(6).toString("hex")}`,
+        topic: "Outbox PostgreSQL Rollback Tx Recovery",
+        contentType: "TUTORIAL",
+        status: "QUEUED",
+        progress: 0,
+      },
+    });
+    await tx.outboxEvent.create({
+      data: {
+        aggregateType: "GenerationJob",
+        aggregateId: jobId1,
+        eventType: "job.created",
+        payload: { jobId: jobId1, userId: testUserId, topic: "Outbox PostgreSQL Rollback Tx Recovery" },
+        status: "PENDING",
+      },
+    });
 
-    // 2. Dispatch failure records PENDING + backoff, then recovery succeeds
+    const sentEvents = [];
     const failDispatch = await dispatchJobOutboxEvent(jobId1, {
       inlineRetries: 0,
       deps: {
+        db: txDb,
         sendEvent: async () => {
           throw new Error("Simulated transient network timeout");
         },
@@ -249,18 +271,18 @@ test("PostgreSQL Integration: Job creation, awaited dispatch, backoff recovery, 
     });
     assert.strictEqual(failDispatch.dispatched, false);
 
-    const afterFailOutbox = await prisma.outboxEvent.findFirst({
+    const afterFailOutbox = await tx.outboxEvent.findFirst({
       where: { aggregateId: jobId1, eventType: "job.created" },
     });
     assert.strictEqual(afterFailOutbox.status, "PENDING");
     assert.strictEqual(afterFailOutbox.retryCount, 1);
     assert.ok(afterFailOutbox.leaseExpiresAt > new Date(), "Backoff leaseExpiresAt must be in the future");
 
-    // Backoff window prevents premature cron recovery (ignoreBackoff: false)
     const skippedByBackoff = await processPendingInngestEvents(`cron-${crypto.randomUUID()}`, {
       aggregateId: jobId1,
       ignoreBackoff: false,
       deps: {
+        db: txDb,
         sendEvent: async (evt) => {
           sentEvents.push(evt);
         },
@@ -268,8 +290,7 @@ test("PostgreSQL Integration: Job creation, awaited dispatch, backoff recovery, 
     });
     assert.strictEqual(skippedByBackoff, 0, "Cron recovery must respect exponential backoff window");
 
-    // Once backoff elapses, cron recovery dispatches with deterministic id: jobId1
-    await prisma.$executeRaw`
+    await tx.$executeRaw`
       UPDATE outbox_events
       SET "leaseExpiresAt" = clock_timestamp() - INTERVAL '1 second'
       WHERE "aggregateId" = ${jobId1}::uuid AND "eventType" = 'job.created'
@@ -277,6 +298,7 @@ test("PostgreSQL Integration: Job creation, awaited dispatch, backoff recovery, 
     const recoveredCount = await processPendingInngestEvents(`cron-${crypto.randomUUID()}`, {
       aggregateId: jobId1,
       deps: {
+        db: txDb,
         sendEvent: async (evt) => {
           sentEvents.push(evt);
         },
@@ -287,9 +309,9 @@ test("PostgreSQL Integration: Job creation, awaited dispatch, backoff recovery, 
     assert.strictEqual(sentEvents[0].name, "devscribe/job.created");
     assert.strictEqual(sentEvents[0].id, jobId1);
 
-    // Duplicate-delivery replay check for DISPATCHED jobId1
     const duplicateReplay = await dispatchJobOutboxEvent(jobId1, {
       deps: {
+        db: txDb,
         sendEvent: async (evt) => {
           sentEvents.push(evt);
         },
@@ -299,12 +321,220 @@ test("PostgreSQL Integration: Job creation, awaited dispatch, backoff recovery, 
     assert.strictEqual(duplicateReplay.alreadyDispatched, true);
     assert.strictEqual(sentEvents.length, 1, "Must not re-send already DISPATCHED event");
 
+    // --- Part B: Active lease protection (non-expired PROCESSING must NOT be reclaimed) ---
+    const activeJobId = crypto.randomUUID();
+    await tx.generationJob.create({
+      data: {
+        id: activeJobId,
+        userId: testUserId,
+        threadId: `th_${crypto.randomBytes(6).toString("hex")}`,
+        topic: "Active Lease Protection",
+        status: "QUEUED",
+      },
+    });
+    await tx.$executeRaw`
+      INSERT INTO outbox_events ("id", "aggregateType", "aggregateId", "eventType", "payload", "status", "retryCount", "lockedAt", "lockedBy", "leaseExpiresAt", "createdAt")
+      VALUES (gen_random_uuid(), 'GenerationJob', ${activeJobId}::uuid, 'job.created', ${JSON.stringify({ jobId: activeJobId })}::jsonb, 'PROCESSING', 1, clock_timestamp(), 'live-worker', clock_timestamp() + INTERVAL '5 minutes', clock_timestamp())
+    `;
+
+    let activeSendCount = 0;
+    const activeClaimed = await processPendingInngestEvents(`recovery-${crypto.randomUUID()}`, {
+      aggregateId: activeJobId,
+      deps: {
+        db: txDb,
+        sendEvent: async () => {
+          activeSendCount++;
+        },
+      },
+    });
+    assert.strictEqual(activeClaimed, 0, "Active non-expired lease must NOT be reclaimed");
+    assert.strictEqual(activeSendCount, 0);
+
+    const activeRow = await tx.outboxEvent.findFirst({
+      where: { aggregateId: activeJobId, eventType: "job.created" },
+    });
+    assert.strictEqual(activeRow.status, "PROCESSING");
+    assert.strictEqual(activeRow.retryCount, 1);
+    assert.strictEqual(activeRow.lockedBy, "live-worker");
+
+    // --- Part C: Expired lease reclaim increments retryCount exactly once ---
+    const concurrentJobId = crypto.randomUUID();
+    await tx.generationJob.create({
+      data: {
+        id: concurrentJobId,
+        userId: testUserId,
+        threadId: `th_${crypto.randomBytes(6).toString("hex")}`,
+        topic: "Expired Lease Reclaim",
+        status: "QUEUED",
+      },
+    });
+    await tx.$executeRaw`
+      INSERT INTO outbox_events ("id", "aggregateType", "aggregateId", "eventType", "payload", "status", "retryCount", "lockedAt", "lockedBy", "leaseExpiresAt", "createdAt")
+      VALUES (gen_random_uuid(), 'GenerationJob', ${concurrentJobId}::uuid, 'job.created', ${JSON.stringify({ jobId: concurrentJobId })}::jsonb, 'PROCESSING', 1, clock_timestamp() - INTERVAL '5 minutes', 'crashed-worker-1', clock_timestamp() - INTERVAL '2 minutes', clock_timestamp())
+    `;
+
+    const concurrentDispatches = [];
+    const [r1, r2] = await Promise.all([
+      processPendingInngestEvents(`recovery-a-${crypto.randomUUID()}`, {
+        aggregateId: concurrentJobId,
+        deps: { db: txDb, sendEvent: async (evt) => concurrentDispatches.push({ worker: "a", id: evt.id }) },
+      }),
+      processPendingInngestEvents(`recovery-b-${crypto.randomUUID()}`, {
+        aggregateId: concurrentJobId,
+        deps: { db: txDb, sendEvent: async (evt) => concurrentDispatches.push({ worker: "b", id: evt.id }) },
+      }),
+    ]);
+
+    assert.strictEqual(r1 + r2, 1, "Strictly one recovery worker must claim the expired lease");
+    assert.strictEqual(concurrentDispatches.length, 1);
+
+    const reclaimedRow = await tx.outboxEvent.findFirst({
+      where: { aggregateId: concurrentJobId, eventType: "job.created" },
+    });
+    assert.strictEqual(reclaimedRow.status, "DISPATCHED");
+    assert.strictEqual(reclaimedRow.retryCount, 2);
+
+    // --- Part D: Repeated worker crashes exhaust OUTBOX_MAX_ATTEMPTS -> outbox & job become FAILED ---
+    const crashJobId = crypto.randomUUID();
+    await tx.generationJob.create({
+      data: {
+        id: crashJobId,
+        userId: testUserId,
+        threadId: `th_${crypto.randomBytes(6).toString("hex")}`,
+        topic: "Repeated Crash Exhaustion",
+        status: "QUEUED",
+      },
+    });
+    await tx.outboxEvent.create({
+      data: {
+        aggregateType: "GenerationJob",
+        aggregateId: crashJobId,
+        eventType: "job.created",
+        payload: { jobId: crashJobId },
+        status: "PENDING",
+      },
+    });
+
+    const crashError = new Error("Simulated process crash mid-dispatch");
+    for (let attempt = 1; attempt <= OUTBOX_MAX_ATTEMPTS; attempt++) {
+      const claimed = await processPendingInngestEvents(`crash-worker-${attempt}`, {
+        aggregateId: crashJobId,
+        ignoreBackoff: true,
+        deps: {
+          sendEvent: async () => {
+            throw crashError;
+          },
+          db: {
+            $queryRaw: txDb.$queryRaw,
+            $executeRaw: async () => {
+              throw crashError;
+            },
+            outboxEvent: txDb.outboxEvent,
+            generationJob: txDb.generationJob,
+            generationEvent: txDb.generationEvent,
+          },
+        },
+      });
+      assert.strictEqual(claimed, 0);
+
+      const midRow = await tx.outboxEvent.findFirst({
+        where: { aggregateId: crashJobId, eventType: "job.created" },
+      });
+      assert.strictEqual(midRow.status, "PROCESSING");
+      assert.strictEqual(midRow.retryCount, attempt, `Crash on attempt ${attempt} must increment retryCount to ${attempt}`);
+
+      await tx.$executeRaw`
+        UPDATE outbox_events
+        SET "leaseExpiresAt" = clock_timestamp() - INTERVAL '5 seconds'
+        WHERE "aggregateId" = ${crashJobId}::uuid AND "eventType" = 'job.created'
+      `;
+    }
+
+    let postExhaustSendCount = 0;
+    const [ex1, ex2] = await Promise.all([
+      processPendingInngestEvents(`exhaust-rec-1-${crypto.randomUUID()}`, {
+        aggregateId: crashJobId,
+        deps: { db: txDb, sendEvent: async () => postExhaustSendCount++ },
+      }),
+      processPendingInngestEvents(`exhaust-rec-2-${crypto.randomUUID()}`, {
+        aggregateId: crashJobId,
+        deps: { db: txDb, sendEvent: async () => postExhaustSendCount++ },
+      }),
+    ]);
+
+    assert.strictEqual(ex1 + ex2, 0, "Exhausted crashed outbox event must not be dispatched");
+    assert.strictEqual(postExhaustSendCount, 0);
+
+    const exhaustedRow = await tx.outboxEvent.findFirst({
+      where: { aggregateId: crashJobId, eventType: "job.created" },
+    });
+    assert.strictEqual(exhaustedRow.status, "FAILED");
+    assert.strictEqual(exhaustedRow.retryCount, OUTBOX_MAX_ATTEMPTS);
+
+    const failedJob = await tx.generationJob.findUnique({ where: { id: crashJobId } });
+    assert.strictEqual(failedJob.status, "FAILED");
+    assert.ok(failedJob.errorMessage && failedJob.errorMessage.length > 0);
+  });
+});
+
+test("PostgreSQL Integration (Non-Claimable Terminal Outbox Records): Duplicate replay protection, concurrent article persistence, and late failure protection", async () => {
+  const testUserId = crypto.randomUUID();
+  const testEmail = `outbox-terminal-${Date.now()}-${crypto.randomBytes(4).toString("hex")}@example.com`;
+  const createdJobIds = [];
+
+  await prisma.user.create({
+    data: { id: testUserId, email: testEmail },
+  });
+
+  try {
+    // 1. Create Job + already-DISPATCHED Outbox directly in PostgreSQL
+    // (Terminal DISPATCHED job.created rows are never claimable by the production recovery cron.)
+    const jobId1 = crypto.randomUUID();
+    createdJobIds.push(jobId1);
+    const threadId1 = `th_${crypto.randomBytes(6).toString("hex")}`;
+
+    await prisma.generationJob.create({
+      data: {
+        id: jobId1,
+        userId: testUserId,
+        threadId: threadId1,
+        topic: "Outbox Terminal Integration",
+        contentType: "TUTORIAL",
+        status: "QUEUED",
+        progress: 0,
+      },
+    });
+    await prisma.outboxEvent.create({
+      data: {
+        aggregateType: "GenerationJob",
+        aggregateId: jobId1,
+        eventType: "job.created",
+        payload: { jobId: jobId1, threadId: threadId1, userId: testUserId, topic: "Outbox Terminal Integration" },
+        status: "DISPATCHED",
+        dispatchedAt: new Date(),
+      },
+    });
+
+    const sentEvents = [];
+
+    // 2. Real Postgres dispatch idempotency guard skips DISPATCHED rows
+    const duplicateReplay = await dispatchJobOutboxEvent(jobId1, {
+      deps: {
+        sendEvent: async (evt) => {
+          sentEvents.push(evt);
+        },
+      },
+    });
+    assert.strictEqual(duplicateReplay.dispatched, true);
+    assert.strictEqual(duplicateReplay.alreadyDispatched, true);
+    assert.strictEqual(sentEvents.length, 0);
+
     // 3. Idempotent article creation under duplicate/concurrent persistCompletedJobArticle calls
     const job1Record = await prisma.generationJob.findUnique({ where: { id: jobId1 } });
     const mockAgentOutput = {
       draftMarkdown: "# Validated Article\n\nDetailed architecture content for concurrency safety.",
       qualityReport: { score: 92, technicalAccuracyScore: 28, codeCompletenessScore: 28, pedagogicalStructureScore: 18, formattingAndSeoScore: 18, critique: "Solid.", revisionRequired: false },
-      outline: { title: "Expired Lease Recovery Guide", summary: "Comprehensive guide on lease recovery." },
+      outline: { title: "Outbox Terminal Integration Guide", summary: "Comprehensive guide on transactional idempotency." },
       research: { findings: "Findings", libraries: [], sources: [] },
       revisionCount: 0,
     };
@@ -326,190 +556,6 @@ test("PostgreSQL Integration: Job creation, awaited dispatch, backoff recovery, 
     await handleJobFailure(jobId1, "Late failure callback");
     const afterLateFail = await prisma.generationJob.findUnique({ where: { id: jobId1 } });
     assert.strictEqual(afterLateFail.status, "COMPLETED");
-  } finally {
-    await prisma.outboxEvent.deleteMany({ where: { aggregateId: { in: createdJobIds } } });
-    await prisma.user.delete({ where: { id: testUserId } }).catch(() => {});
-  }
-});
-
-test("PostgreSQL Integration: Abandoned/crashed lease attempt counting, active lease protection, concurrent reclaim, and crash exhaustion", async () => {
-  const testUserId = crypto.randomUUID();
-  const testEmail = `outbox-crash-${Date.now()}@example.com`;
-  const createdJobIds = [];
-
-  await prisma.user.create({
-    data: { id: testUserId, email: testEmail },
-  });
-
-  try {
-    // --- Scenario A: Active lease is NEVER reclaimed prematurely ---
-    const activeJobId = crypto.randomUUID();
-    createdJobIds.push(activeJobId);
-    await prisma.generationJob.create({
-      data: {
-        id: activeJobId,
-        userId: testUserId,
-        threadId: `th_${crypto.randomBytes(6).toString("hex")}`,
-        topic: "Active Lease Protection",
-        status: "QUEUED",
-      },
-    });
-    await prisma.$executeRaw`
-      INSERT INTO outbox_events ("id", "aggregateType", "aggregateId", "eventType", "payload", "status", "retryCount", "lockedAt", "lockedBy", "leaseExpiresAt", "createdAt")
-      VALUES (gen_random_uuid(), 'GenerationJob', ${activeJobId}::uuid, 'job.created', ${JSON.stringify({ jobId: activeJobId })}::jsonb, 'PROCESSING', 1, NOW(), 'live-worker', NOW() + INTERVAL '60 seconds', NOW())
-    `;
-
-    let activeSendCount = 0;
-    const activeClaimed = await processPendingInngestEvents(`recovery-${crypto.randomUUID()}`, {
-      aggregateId: activeJobId,
-      deps: {
-        sendEvent: async () => {
-          activeSendCount++;
-        },
-      },
-    });
-    assert.strictEqual(activeClaimed, 0, "Active non-expired lease must NOT be reclaimed");
-    assert.strictEqual(activeSendCount, 0);
-
-    const activeRow = await prisma.outboxEvent.findFirst({
-      where: { aggregateId: activeJobId, eventType: "job.created" },
-    });
-    assert.strictEqual(activeRow.status, "PROCESSING");
-    assert.strictEqual(activeRow.retryCount, 1, "Active lease retryCount must remain unchanged");
-    assert.strictEqual(activeRow.lockedBy, "live-worker");
-
-    // --- Scenario B: One expired lease reclaimed by two concurrent recovery workers -> counted exactly once ---
-    const concurrentJobId = crypto.randomUUID();
-    createdJobIds.push(concurrentJobId);
-    await prisma.generationJob.create({
-      data: {
-        id: concurrentJobId,
-        userId: testUserId,
-        threadId: `th_${crypto.randomBytes(6).toString("hex")}`,
-        topic: "Concurrent Expired Lease Reclaim",
-        status: "QUEUED",
-      },
-    });
-    // Worker 1 claimed attempt 1 (retryCount = 1) and crashed before finishing
-    await prisma.$executeRaw`
-      INSERT INTO outbox_events ("id", "aggregateType", "aggregateId", "eventType", "payload", "status", "retryCount", "lockedAt", "lockedBy", "leaseExpiresAt", "createdAt")
-      VALUES (gen_random_uuid(), 'GenerationJob', ${concurrentJobId}::uuid, 'job.created', ${JSON.stringify({ jobId: concurrentJobId })}::jsonb, 'PROCESSING', 1, NOW() - INTERVAL '5 minutes', 'crashed-worker-1', NOW() - INTERVAL '2 minutes', NOW())
-    `;
-
-    const concurrentDispatches = [];
-    const [r1, r2] = await Promise.all([
-      processPendingInngestEvents(`recovery-a-${crypto.randomUUID()}`, {
-        aggregateId: concurrentJobId,
-        deps: { sendEvent: async (evt) => concurrentDispatches.push({ worker: "a", id: evt.id }) },
-      }),
-      processPendingInngestEvents(`recovery-b-${crypto.randomUUID()}`, {
-        aggregateId: concurrentJobId,
-        deps: { sendEvent: async (evt) => concurrentDispatches.push({ worker: "b", id: evt.id }) },
-      }),
-    ]);
-
-    assert.strictEqual(r1 + r2, 1, "Strictly one concurrent recovery worker must claim the expired lease");
-    assert.strictEqual(concurrentDispatches.length, 1);
-
-    const reclaimedRow = await prisma.outboxEvent.findFirst({
-      where: { aggregateId: concurrentJobId, eventType: "job.created" },
-    });
-    assert.strictEqual(reclaimedRow.status, "DISPATCHED");
-    assert.strictEqual(reclaimedRow.retryCount, 2, "Abandoned attempt + reclaim must count retryCount as 2 (no double-count)");
-
-    // --- Scenario C: Repeated worker crashes exhaust OUTBOX_MAX_ATTEMPTS -> outbox & job become FAILED ---
-    const crashJobId = crypto.randomUUID();
-    createdJobIds.push(crashJobId);
-    await prisma.generationJob.create({
-      data: {
-        id: crashJobId,
-        userId: testUserId,
-        threadId: `th_${crypto.randomBytes(6).toString("hex")}`,
-        topic: "Repeated Crash Exhaustion",
-        status: "QUEUED",
-      },
-    });
-    await prisma.outboxEvent.create({
-      data: {
-        aggregateType: "GenerationJob",
-        aggregateId: crashJobId,
-        eventType: "job.created",
-        payload: { jobId: crashJobId },
-        status: "PENDING",
-      },
-    });
-
-    const crashError = new Error("Simulated process crash mid-dispatch");
-    for (let attempt = 1; attempt <= OUTBOX_MAX_ATTEMPTS; attempt++) {
-      // Simulate real claim incrementing retryCount followed by an ungraceful process crash
-      // before ack or revert SQL executes (leaving status='PROCESSING' until lease expires).
-      const claimed = await processPendingInngestEvents(`crash-worker-${attempt}`, {
-        aggregateId: crashJobId,
-        ignoreBackoff: true,
-        deps: {
-          sendEvent: async () => {
-            throw crashError;
-          },
-          db: {
-            $queryRaw: prisma.$queryRaw.bind(prisma),
-            $executeRaw: async () => {
-              throw crashError;
-            },
-            outboxEvent: prisma.outboxEvent,
-            generationJob: prisma.generationJob,
-            generationEvent: prisma.generationEvent,
-          },
-        },
-      });
-      assert.strictEqual(claimed, 0);
-
-      const midRow = await prisma.outboxEvent.findFirst({
-        where: { aggregateId: crashJobId, eventType: "job.created" },
-      });
-      assert.strictEqual(midRow.status, "PROCESSING");
-      assert.strictEqual(midRow.retryCount, attempt, `Crash on attempt ${attempt} must increment retryCount to ${attempt}`);
-
-      // Advance clock past lease expiry so next recovery worker sees an expired PROCESSING lease
-      await prisma.$executeRaw`
-        UPDATE outbox_events
-        SET "leaseExpiresAt" = clock_timestamp() - INTERVAL '5 seconds'
-        WHERE "aggregateId" = ${crashJobId}::uuid AND "eventType" = 'job.created'
-      `;
-    }
-
-    // After OUTBOX_MAX_ATTEMPTS crashes, two concurrent recovery workers race -> exhausted event & job become FAILED
-    let postExhaustSendCount = 0;
-    const [ex1, ex2] = await Promise.all([
-      processPendingInngestEvents(`exhaust-rec-1-${crypto.randomUUID()}`, {
-        aggregateId: crashJobId,
-        deps: {
-          sendEvent: async () => {
-            postExhaustSendCount++;
-          },
-        },
-      }),
-      processPendingInngestEvents(`exhaust-rec-2-${crypto.randomUUID()}`, {
-        aggregateId: crashJobId,
-        deps: {
-          sendEvent: async () => {
-            postExhaustSendCount++;
-          },
-        },
-      }),
-    ]);
-
-    assert.strictEqual(ex1 + ex2, 0, "Exhausted crashed outbox event must not be dispatched");
-    assert.strictEqual(postExhaustSendCount, 0);
-
-    const exhaustedRow = await prisma.outboxEvent.findFirst({
-      where: { aggregateId: crashJobId, eventType: "job.created" },
-    });
-    assert.strictEqual(exhaustedRow.status, "FAILED");
-    assert.strictEqual(exhaustedRow.retryCount, OUTBOX_MAX_ATTEMPTS);
-
-    const failedJob = await prisma.generationJob.findUnique({ where: { id: crashJobId } });
-    assert.strictEqual(failedJob.status, "FAILED");
-    assert.ok(failedJob.errorMessage && failedJob.errorMessage.length > 0);
   } finally {
     await prisma.outboxEvent.deleteMany({ where: { aggregateId: { in: createdJobIds } } });
     await prisma.user.delete({ where: { id: testUserId } }).catch(() => {});
