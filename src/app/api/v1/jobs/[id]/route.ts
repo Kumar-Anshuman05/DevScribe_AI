@@ -1,8 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
+import crypto from "crypto";
 import { z } from "zod";
 import prisma from "@/lib/prisma";
 import { resolveUserAuth } from "@/lib/auth/resolveAuth";
 import { ApiError } from "@/lib/api/error";
+
+export const dynamic = "force-dynamic";
 
 const jobIdSchema = z.string().uuid();
 
@@ -13,11 +16,25 @@ export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const requestId = req.headers.get("x-request-id") || `req_${crypto.randomBytes(4).toString("hex")}`;
+  const startedAt = Date.now();
+  let resolvedId: string | null = null;
+
   try {
     const auth = await resolveUserAuth(req, "generate:read");
     const { id } = await params;
+    resolvedId = id;
 
     if (!jobIdSchema.safeParse(id).success) {
+      console.warn(
+        `[Jobs API GET] ${JSON.stringify({
+          requestId,
+          jobId: id,
+          found: false,
+          httpStatus: 400,
+          elapsedMs: Date.now() - startedAt,
+        })}`
+      );
       return NextResponse.json(
         {
           success: false,
@@ -51,6 +68,15 @@ export async function GET(
     });
 
     if (!job) {
+      console.warn(
+        `[Jobs API GET] ${JSON.stringify({
+          requestId,
+          jobId: id,
+          found: false,
+          httpStatus: 404,
+          elapsedMs: Date.now() - startedAt,
+        })}`
+      );
       return NextResponse.json(
         { success: false, error: { code: "NOT_FOUND", message: `Job ${id} not found.` } },
         { status: 404 }
@@ -59,11 +85,31 @@ export async function GET(
 
     // Tenant isolation check
     if (job.userId !== auth.userId) {
+      console.warn(
+        `[Jobs API GET] ${JSON.stringify({
+          requestId,
+          jobId: id,
+          found: true,
+          httpStatus: 403,
+          elapsedMs: Date.now() - startedAt,
+        })}`
+      );
       return NextResponse.json(
         { success: false, error: { code: "FORBIDDEN", message: "Access to this resource is prohibited." } },
         { status: 403 }
       );
     }
+
+    console.log(
+      `[Jobs API GET] ${JSON.stringify({
+        requestId,
+        jobId: job.id,
+        found: true,
+        jobStatus: job.status,
+        httpStatus: 200,
+        elapsedMs: Date.now() - startedAt,
+      })}`
+    );
 
     return NextResponse.json({
       success: true,
@@ -91,11 +137,28 @@ export async function GET(
     });
   } catch (err: any) {
     if (err instanceof ApiError) {
+      console.warn(
+        `[Jobs API GET] ${JSON.stringify({
+          requestId,
+          jobId: resolvedId,
+          httpStatus: err.statusCode,
+          errorCode: err.errorCode,
+          elapsedMs: Date.now() - startedAt,
+        })}`
+      );
       return NextResponse.json(
         { success: false, error: { code: err.errorCode, message: err.message } },
         { status: err.statusCode }
       );
     }
+    console.error(
+      `[Jobs API GET Error] ${JSON.stringify({
+        requestId,
+        jobId: resolvedId,
+        httpStatus: 500,
+        elapsedMs: Date.now() - startedAt,
+      })}`
+    );
     return NextResponse.json(
       { success: false, error: { code: "INTERNAL_ERROR", message: err.message } },
       { status: 500 }

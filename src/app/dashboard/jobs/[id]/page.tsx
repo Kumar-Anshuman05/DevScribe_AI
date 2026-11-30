@@ -22,6 +22,12 @@ import {
   TERMINAL_JOB_STATUSES,
   derivePipelineAgentStates,
 } from "@/lib/agents/progress";
+import {
+  ACTIVE_POLL_INTERVAL_MS,
+  INITIAL_404_RETRY_DELAYS_MS,
+  JobTelemetryController,
+  type PollerState,
+} from "@/lib/jobs/jobPolling";
 
 interface JobData {
   id: string;
@@ -89,147 +95,61 @@ export default function JobTelemetryPage({ params }: { params: Promise<{ id: str
   const resolvedParams = use(params);
   const jobId = resolvedParams.id;
 
-  const [job, setJob] = useState<JobData | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [errorStatus, setErrorStatus] = useState<number | null>(null);
-  const [pollWarning, setPollWarning] = useState<string | null>(null);
-  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [pollerState, setPollerState] = useState<PollerState<JobData>>({
+    job: null,
+    loading: true,
+    error: null,
+    errorStatus: null,
+    pollWarning: null,
+    isRefreshing: false,
+    initialRetryAttempt: 0,
+    stopPolling: false,
+  });
 
-  const abortControllerRef = useRef<AbortController | null>(null);
-  const jobRef = useRef<JobData | null>(null);
-  const stopPollingRef = useRef(false);
+  const controllerRef = useRef<JobTelemetryController<JobData> | null>(null);
 
-  useEffect(() => {
-    jobRef.current = job;
-  }, [job]);
-
-  const fetchJob = useCallback(
-    async (options?: { manual?: boolean }) => {
-      if (abortControllerRef.current) {
-        abortControllerRef.current.abort();
-      }
-      const controller = new AbortController();
-      abortControllerRef.current = controller;
-
-      if (options?.manual) {
-        setIsRefreshing(true);
-      }
-
-      try {
-        const res = await fetch(`/api/v1/jobs/${encodeURIComponent(jobId)}`, {
-          signal: controller.signal,
-          cache: "no-store",
-        });
-
-        let payload: any = null;
-        try {
-          payload = await res.json();
-        } catch {
-          payload = null;
-        }
-
-        if (!res.ok) {
-          const message =
-            payload?.error?.message ||
-            (res.status === 401
-              ? "Your session has expired. Please sign in again."
-              : res.status === 403
-              ? "You do not have permission to view this job."
-              : res.status === 404
-              ? "Generation job not found."
-              : res.status === 400
-              ? "Invalid generation job identifier."
-              : `Failed to load job (HTTP ${res.status}).`);
-
-          // Permanent client errors should immediately stop background polling
-          if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 404) {
-            stopPollingRef.current = true;
-            setErrorStatus(res.status);
-            setError(message);
-            setPollWarning(null);
-          } else if (jobRef.current) {
-            setPollWarning(message);
-          } else {
-            setErrorStatus(res.status);
-            setError(message);
-          }
-          return;
-        }
-
-        if (!payload?.data) {
-          throw new Error("Malformed telemetry payload received from server.");
-        }
-
-        setError(null);
-        setErrorStatus(null);
-        setPollWarning(null);
-        setJob(payload.data);
-
-        if (TERMINAL_JOB_STATUSES.has(payload.data.status)) {
-          stopPollingRef.current = true;
-        }
-      } catch (err: any) {
-        if (err?.name === "AbortError") {
-          return;
-        }
-        const message = err?.message || "Network error while fetching job telemetry.";
-        if (jobRef.current) {
-          setPollWarning(`Telemetry refresh paused: ${message}`);
-        } else {
-          setError(message);
-        }
-      } finally {
-        if (abortControllerRef.current === controller) {
-          abortControllerRef.current = null;
-        }
-        setLoading(false);
-        setIsRefreshing(false);
-      }
-    },
-    [jobId]
-  );
+  const fetchJob = useCallback((options?: { manual?: boolean }) => {
+    void controllerRef.current?.load(options);
+  }, []);
 
   useEffect(() => {
-    stopPollingRef.current = false;
-    setLoading(true);
-    setError(null);
-    setErrorStatus(null);
-    setPollWarning(null);
-    setJob(null);
-
-    fetchJob();
+    const controller = new JobTelemetryController<JobData>(jobId, {
+      fetcher: (url, init) => fetch(url, init),
+      scheduleTimeout: (fn, ms) => window.setTimeout(fn, ms),
+      clearScheduledTimeout: (handle) => window.clearTimeout(handle as number),
+      onStateChange: setPollerState,
+    });
+    controllerRef.current = controller;
+    setPollerState(controller.getState());
+    void controller.load();
 
     return () => {
-      abortControllerRef.current?.abort();
+      controller.dispose();
+      if (controllerRef.current === controller) {
+        controllerRef.current = null;
+      }
     };
-  }, [jobId, fetchJob]);
+  }, [jobId]);
 
+  const { job, loading, error, errorStatus, pollWarning, isRefreshing, initialRetryAttempt, stopPolling } =
+    pollerState;
   const isTerminal = job ? TERMINAL_JOB_STATUSES.has(job.status) : false;
 
   useEffect(() => {
-    if (isTerminal || errorStatus === 400 || errorStatus === 401 || errorStatus === 403 || errorStatus === 404) {
+    if (isTerminal || stopPolling) {
       return;
     }
 
-    const interval = setInterval(() => {
-      if (stopPollingRef.current) {
-        clearInterval(interval);
-        return;
-      }
+    const interval = window.setInterval(() => {
       if (typeof document !== "undefined" && document.visibilityState === "hidden") {
         return;
       }
-      fetchJob();
-    }, 3000);
+      void controllerRef.current?.load();
+    }, ACTIVE_POLL_INTERVAL_MS);
 
     const handleVisibilityChange = () => {
-      if (
-        typeof document !== "undefined" &&
-        document.visibilityState === "visible" &&
-        !stopPollingRef.current
-      ) {
-        fetchJob();
+      if (typeof document !== "undefined" && document.visibilityState === "visible") {
+        void controllerRef.current?.load();
       }
     };
 
@@ -238,12 +158,12 @@ export default function JobTelemetryPage({ params }: { params: Promise<{ id: str
     }
 
     return () => {
-      clearInterval(interval);
+      window.clearInterval(interval);
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", handleVisibilityChange);
       }
     };
-  }, [isTerminal, errorStatus, fetchJob]);
+  }, [isTerminal, stopPolling]);
 
   const telemetry = useMemo(() => {
     if (!job) return null;
@@ -259,7 +179,11 @@ export default function JobTelemetryPage({ params }: { params: Promise<{ id: str
     return (
       <div className="py-20 text-center space-y-3">
         <RefreshCw className="h-8 w-8 animate-spin text-primary mx-auto" />
-        <p className="text-sm text-muted-foreground">Loading job telemetry...</p>
+        <p className="text-sm text-muted-foreground">
+          {initialRetryAttempt > 0
+            ? `Initializing job telemetry (attempt ${initialRetryAttempt + 1}/${INITIAL_404_RETRY_DELAYS_MS.length + 1})...`
+            : "Loading job telemetry..."}
+        </p>
       </div>
     );
   }
@@ -288,7 +212,7 @@ export default function JobTelemetryPage({ params }: { params: Promise<{ id: str
               <Button variant="outline">Return to Dashboard</Button>
             </Link>
           )}
-          {(!errorStatus || errorStatus >= 500) && (
+          {(!errorStatus || errorStatus === 404 || errorStatus >= 500) && (
             <Button onClick={() => fetchJob({ manual: true })}>Retry</Button>
           )}
         </div>

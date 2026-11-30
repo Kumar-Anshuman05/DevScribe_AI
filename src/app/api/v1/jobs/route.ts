@@ -23,6 +23,7 @@ const createJobSchema = z.object({
  */
 export async function POST(req: NextRequest) {
   const requestId = `req_${crypto.randomBytes(4).toString("hex")}`;
+  const startedAt = Date.now();
   const timestamp = new Date().toISOString();
 
   try {
@@ -132,12 +133,36 @@ export async function POST(req: NextRequest) {
     );
 
     // Ensure job.created outbox event is durably handed off to Inngest strictly AFTER commit
-    const committedJobId = (idempotencyResult.payload as any)?.data?.jobId;
+    const committedJobId = (idempotencyResult.payload as any)?.data?.jobId ?? null;
+    console.log(
+      `[Jobs API POST] ${JSON.stringify({
+        requestId,
+        jobId: committedJobId,
+        idempotentReplay: idempotencyResult.isCached,
+        txCompleted: true,
+        elapsedMs: Date.now() - startedAt,
+      })}`
+    );
+
     if (committedJobId) {
       const dispatchResult = await dispatchJobOutboxEvent(committedJobId, {
         inlineRetries: 1,
         retryDelayMs: 500,
       });
+
+      const outHttpStatus = dispatchResult.dispatched ? idempotencyResult.statusCode : 503;
+      console.log(
+        `[Jobs API POST Dispatch] ${JSON.stringify({
+          requestId,
+          jobId: committedJobId,
+          idempotentReplay: idempotencyResult.isCached,
+          dispatched: dispatchResult.dispatched,
+          alreadyDispatched: dispatchResult.alreadyDispatched,
+          attempts: dispatchResult.attempts,
+          httpStatus: outHttpStatus,
+          elapsedMs: Date.now() - startedAt,
+        })}`
+      );
 
       if (!dispatchResult.dispatched) {
         return NextResponse.json(
@@ -166,6 +191,15 @@ export async function POST(req: NextRequest) {
     });
   } catch (err: any) {
     if (err instanceof ApiError) {
+      console.warn(
+        `[Jobs API POST Error] ${JSON.stringify({
+          requestId,
+          jobId: null,
+          httpStatus: err.statusCode,
+          errorCode: err.errorCode,
+          elapsedMs: Date.now() - startedAt,
+        })}`
+      );
       return NextResponse.json(
         {
           success: false,

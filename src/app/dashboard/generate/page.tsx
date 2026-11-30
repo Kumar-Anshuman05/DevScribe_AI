@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Card, Button, Badge } from "@/components/ui";
 import { Sparkles, Loader2, ArrowRight, BookOpen, Code2, AlertCircle } from "lucide-react";
@@ -27,6 +27,8 @@ export default function GenerateStudioPage() {
   const [frameworksInput, setFrameworksInput] = useState("");
   const [additionalGuidelines, setAdditionalGuidelines] = useState("");
 
+  const pendingSubmissionRef = useRef<{ payloadKey: string; idempotencyKey: string } | null>(null);
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     const formValues = {
@@ -50,9 +52,14 @@ export default function GenerateStudioPage() {
     setErrorMessage(null);
 
     const payload = buildGenerationJobPayload(formValues);
+    const payloadKey = JSON.stringify(payload);
 
-    // Generate unique client idempotency key
-    const idempotencyKey = `idemp_${crypto.randomUUID()}`;
+    // Reuse the same Idempotency-Key when retrying an identical failed submission (e.g., 503 dispatch retry)
+    const idempotencyKey =
+      pendingSubmissionRef.current?.payloadKey === payloadKey
+        ? pendingSubmissionRef.current.idempotencyKey
+        : `idemp_${crypto.randomUUID()}`;
+    pendingSubmissionRef.current = { payloadKey, idempotencyKey };
 
     try {
       const response = await fetch("/api/v1/jobs", {
@@ -69,6 +76,8 @@ export default function GenerateStudioPage() {
       if (!response.ok) {
         throw new Error(data.error?.message || "Failed to submit generation job.");
       }
+
+      pendingSubmissionRef.current = null;
 
       const jobId = data.data?.jobId;
       if (jobId) {
