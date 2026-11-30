@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
 import prisma from "@/lib/prisma";
 import { resolveUserAuth } from "@/lib/auth/resolveAuth";
 import { ApiError } from "@/lib/api/error";
+
+const jobIdSchema = z.string().uuid();
 
 /**
  * GET /api/v1/jobs/[id] — Poll Live Job Telemetry & Execution Events
@@ -13,6 +16,19 @@ export async function GET(
   try {
     const auth = await resolveUserAuth(req, "generate:read");
     const { id } = await params;
+
+    if (!jobIdSchema.safeParse(id).success) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: {
+            code: "INVALID_JOB_ID",
+            message: "Invalid job identifier. Expected a valid UUID.",
+          },
+        },
+        { status: 400 }
+      );
+    }
 
     const job = await prisma.generationJob.findUnique({
       where: { id },
@@ -29,7 +45,7 @@ export async function GET(
         },
         events: {
           orderBy: { createdAt: "desc" },
-          take: 20,
+          take: 50,
         },
       },
     });
@@ -68,6 +84,7 @@ export async function GET(
         startedAt: job.startedAt?.toISOString() || null,
         completedAt: job.completedAt?.toISOString() || null,
         createdAt: job.createdAt.toISOString(),
+        updatedAt: job.updatedAt?.toISOString?.() || job.createdAt.toISOString(),
         article: job.article,
         events: job.events,
       },

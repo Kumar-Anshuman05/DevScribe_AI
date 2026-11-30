@@ -7,6 +7,80 @@ import { contentWriterAgentNode } from "./writer";
 import { validateArticleCode } from "./codeValidator";
 import { qualityReviewerAgentNode } from "./reviewer";
 import { getSafeCheckpointer } from "./checkpointer";
+import type { InstrumentedNodeKey } from "./progress";
+import {
+  recordNodeStart,
+  recordNodeComplete,
+  recordNodeFailure,
+  type TelemetryDbClient,
+} from "./telemetry";
+
+export type GraphNodeFn = (
+  state: ArticleStateType
+) => Promise<Partial<ArticleStateType>>;
+
+export interface GraphNodeOverrides {
+  researcher?: GraphNodeFn;
+  planner?: GraphNodeFn;
+  writer?: GraphNodeFn;
+  code_validator?: GraphNodeFn;
+  reviewer?: GraphNodeFn;
+  revision_counter?: GraphNodeFn;
+  finalizer?: GraphNodeFn;
+}
+
+/**
+ * Wraps a LangGraph node function with durable PostgreSQL telemetry.
+ * Records NODE_STARTED, NODE_COMPLETED, and NODE_FAILED while preserving errors verbatim.
+ */
+export function withNodeTelemetry(
+  nodeName: InstrumentedNodeKey,
+  nodeFn: GraphNodeFn,
+  db?: TelemetryDbClient
+): GraphNodeFn {
+  return async (state: ArticleStateType) => {
+    const startRevision = state.revisionCount ?? 0;
+    // revision_counter transitions state into the next revision pass
+    const startTelemetryRevision =
+      nodeName === "revision_counter" ? startRevision + 1 : startRevision;
+    const startedAt = Date.now();
+
+    await recordNodeStart({
+      jobId: state.jobId,
+      nodeName,
+      revisionCount: startTelemetryRevision,
+      db,
+    });
+
+    try {
+      const result = await nodeFn(state);
+      const completedRevision =
+        typeof result?.revisionCount === "number"
+          ? result.revisionCount
+          : startTelemetryRevision;
+
+      await recordNodeComplete({
+        jobId: state.jobId,
+        nodeName,
+        revisionCount: completedRevision,
+        durationMs: Date.now() - startedAt,
+        db,
+      });
+
+      return result;
+    } catch (error) {
+      await recordNodeFailure({
+        jobId: state.jobId,
+        nodeName,
+        revisionCount: startTelemetryRevision,
+        durationMs: Date.now() - startedAt,
+        error,
+        db,
+      });
+      throw error;
+    }
+  };
+}
 
 /**
  * Code Validation Node: runs deterministic AST syntax checks on the draft markdown.
@@ -93,16 +167,49 @@ async function revisionCounterNode(state: ArticleStateType): Promise<Partial<Art
  * Constructs and compiles the LangGraph Multi-Agent Workflow.
  * Durable PostgreSQL checkpointer is required; fails fast if not available.
  */
-export async function createDevScribeAgentGraph() {
+export async function createDevScribeAgentGraph(options?: {
+  nodes?: GraphNodeOverrides;
+  checkpointer?: Awaited<ReturnType<typeof getSafeCheckpointer>>;
+  telemetryDb?: TelemetryDbClient;
+}) {
+  const nodes = options?.nodes;
+  const telemetryDb = options?.telemetryDb;
+
   const workflow = new StateGraph(ArticleStateAnnotation)
-    // 1. Add Agent Nodes
-    .addNode("researcher", researchAgentNode)
-    .addNode("planner", planningAgentNode)
-    .addNode("writer", contentWriterAgentNode)
-    .addNode("code_validator", codeValidationNode)
-    .addNode("reviewer", qualityReviewerAgentNode)
-    .addNode("revision_counter", revisionCounterNode)
-    .addNode("finalizer", finalizeNode)
+    // 1. Add Instrumented Agent Nodes
+    .addNode(
+      "researcher",
+      withNodeTelemetry("researcher", nodes?.researcher ?? researchAgentNode, telemetryDb)
+    )
+    .addNode(
+      "planner",
+      withNodeTelemetry("planner", nodes?.planner ?? planningAgentNode, telemetryDb)
+    )
+    .addNode(
+      "writer",
+      withNodeTelemetry("writer", nodes?.writer ?? contentWriterAgentNode, telemetryDb)
+    )
+    .addNode(
+      "code_validator",
+      withNodeTelemetry(
+        "code_validator",
+        nodes?.code_validator ?? codeValidationNode,
+        telemetryDb
+      )
+    )
+    .addNode(
+      "reviewer",
+      withNodeTelemetry("reviewer", nodes?.reviewer ?? qualityReviewerAgentNode, telemetryDb)
+    )
+    .addNode(
+      "revision_counter",
+      withNodeTelemetry(
+        "revision_counter",
+        nodes?.revision_counter ?? revisionCounterNode,
+        telemetryDb
+      )
+    )
+    .addNode("finalizer", nodes?.finalizer ?? finalizeNode)
 
     // 2. Add Fixed Edges
     .addEdge("__start__", "researcher")
@@ -120,6 +227,6 @@ export async function createDevScribeAgentGraph() {
     .addEdge("finalizer", END);
 
   // Enforce durable PostgreSQL checkpointer unconditionally
-  const checkpointer = await getSafeCheckpointer();
+  const checkpointer = options?.checkpointer ?? (await getSafeCheckpointer());
   return workflow.compile({ checkpointer });
 }

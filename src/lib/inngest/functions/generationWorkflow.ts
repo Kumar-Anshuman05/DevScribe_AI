@@ -2,6 +2,8 @@ import { inngest } from "../client";
 import { NonRetriableError } from "inngest";
 import prisma from "@/lib/prisma";
 import { createDevScribeAgentGraph } from "@/lib/agents/graph";
+import { INITIAL_JOB_PROGRESS } from "@/lib/agents/progress";
+import { recordSupervisorStart } from "@/lib/agents/telemetry";
 import { processPendingWebhookDeliveries } from "@/lib/webhooks/dispatcher";
 
 /**
@@ -325,9 +327,9 @@ export const generationWorkflow = inngest.createFunction(
       return await prisma.generationJob.update({
         where: { id: jobId },
         data: {
-          status: "RESEARCHING",
-          startedAt: new Date(),
-          progress: 15,
+          status: existingJob.status === "QUEUED" ? "RESEARCHING" : existingJob.status,
+          startedAt: existingJob.startedAt || new Date(),
+          progress: Math.max(existingJob.progress ?? 0, INITIAL_JOB_PROGRESS),
         },
       });
     });
@@ -353,16 +355,9 @@ export const generationWorkflow = inngest.createFunction(
         );
       }
 
-      // Record NODE_STARTED generation event with verified foreign key job.id
+      // Record NODE_STARTED generation event idempotently with verified foreign key job.id
       try {
-        await prisma.generationEvent.create({
-          data: {
-            jobId: job.id,
-            agentName: "supervisor",
-            eventType: "NODE_STARTED",
-            stateSnapshot: { stage: "PIPELINE_START" },
-          },
-        });
+        await recordSupervisorStart(job.id);
       } catch (err: any) {
         if (err.code === "P2003") {
           throw new NonRetriableError(
