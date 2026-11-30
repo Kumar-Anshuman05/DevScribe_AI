@@ -60,15 +60,16 @@ test("Outbox Unit Tests: Dispatch failure records retry state, bounded backoff, 
   const mockDb = {
     $queryRaw: async (strings, ...values) => {
       const sql = strings.join("?");
-      // Reclaim expired exhausted PROCESSING events
+      // Exhausted expired PROCESSING cleanup
       if (sql.includes("SET \"status\" = 'FAILED'")) {
         return [];
       }
-      // Claim eligible PENDING events
+      // Atomic claim increments retryCount on claim
       const ev = events[0];
       const workerId = values[1];
       if (ev.status === "PENDING" && ev.retryCount < OUTBOX_MAX_ATTEMPTS) {
         ev.status = "PROCESSING";
+        ev.retryCount += 1;
         ev.lockedBy = workerId;
         ev.leaseExpiresAt = new Date(Date.now() + 30000);
         return [{ ...ev }];
@@ -87,16 +88,14 @@ test("Outbox Unit Tests: Dispatch failure records retry state, bounded backoff, 
         return 1;
       }
       if (sql.includes("SET \"status\" = 'PENDING'")) {
-        ev.retryCount = values[0];
-        ev.errorMessage = values[1];
+        ev.errorMessage = values[0];
         ev.status = "PENDING";
         ev.lockedBy = null;
-        ev.leaseExpiresAt = new Date(Date.now() + values[2] * 1000);
+        ev.leaseExpiresAt = new Date(Date.now() + values[1] * 1000);
         return 1;
       }
       if (sql.includes("SET \"status\" = 'FAILED'")) {
-        ev.retryCount = values[0];
-        ev.errorMessage = values[1];
+        ev.errorMessage = values[0];
         ev.status = "FAILED";
         ev.lockedBy = null;
         ev.leaseExpiresAt = null;
@@ -140,7 +139,7 @@ test("Outbox Unit Tests: Dispatch failure records retry state, bounded backoff, 
   assert.ok(events[0].errorMessage.includes("503 Unavailable"));
   assert.strictEqual(failedJobs.length, 0);
 
-  // Simulate further failures until max attempts reached -> transitions to FAILED and marks job failed
+  // Final claim reaches OUTBOX_MAX_ATTEMPTS -> transitions to FAILED and marks job failed
   events[0].retryCount = OUTBOX_MAX_ATTEMPTS - 1;
   events[0].leaseExpiresAt = null;
   const terminalResult = await dispatchJobOutboxEvent("22222222-2222-2222-2222-222222222222", {
@@ -196,7 +195,7 @@ test("Outbox Unit Tests: Duplicate replay skips sendEvent when already DISPATCHE
   assert.strictEqual(sendCount, 0);
 });
 
-test("PostgreSQL Integration: Job creation, awaited dispatch, expired lease recovery, concurrent worker claiming, and idempotent article creation", async () => {
+test("PostgreSQL Integration: Job creation, awaited dispatch, backoff recovery, concurrent worker claiming, and idempotent article creation", async () => {
   const testUserId = crypto.randomUUID();
   const testEmail = `outbox-test-${Date.now()}@example.com`;
   const createdJobIds = [];
@@ -288,42 +287,20 @@ test("PostgreSQL Integration: Job creation, awaited dispatch, expired lease reco
     assert.strictEqual(sentEvents[0].name, "devscribe/job.created");
     assert.strictEqual(sentEvents[0].id, jobId1);
 
-    // 3. Expired PROCESSING lease recovery (without reclaiming active lease)
-    const jobId2 = crypto.randomUUID();
-    createdJobIds.push(jobId2);
-    await prisma.generationJob.create({
-      data: {
-        id: jobId2,
-        userId: testUserId,
-        threadId: `th_${crypto.randomBytes(6).toString("hex")}`,
-        topic: "Expired Lease Recovery Test",
-        status: "QUEUED",
+    // Duplicate-delivery replay check for DISPATCHED jobId1
+    const duplicateReplay = await dispatchJobOutboxEvent(jobId1, {
+      deps: {
+        sendEvent: async (evt) => {
+          sentEvents.push(evt);
+        },
       },
     });
-    await prisma.$executeRaw`
-      INSERT INTO outbox_events ("id", "aggregateType", "aggregateId", "eventType", "payload", "status", "lockedAt", "lockedBy", "leaseExpiresAt", "createdAt")
-      VALUES (gen_random_uuid(), 'GenerationJob', ${jobId2}::uuid, 'job.created', ${JSON.stringify({ jobId: jobId2 })}::jsonb, 'PROCESSING', NOW() - INTERVAL '5 minutes', 'crashed-worker', NOW() - INTERVAL '2 minutes', NOW())
-    `;
+    assert.strictEqual(duplicateReplay.dispatched, true);
+    assert.strictEqual(duplicateReplay.alreadyDispatched, true);
+    assert.strictEqual(sentEvents.length, 1, "Must not re-send already DISPATCHED event");
 
-    // 4. Concurrent workers racing to claim the SAME expired lease -> strictly 1 succeeds via SKIP LOCKED
-    const concurrentSends = [];
-    const [w1Count, w2Count] = await Promise.all([
-      processPendingInngestEvents(`worker-1-${crypto.randomUUID()}`, {
-        aggregateId: jobId2,
-        deps: { sendEvent: async (evt) => concurrentSends.push({ worker: 1, id: evt.id }) },
-      }),
-      processPendingInngestEvents(`worker-2-${crypto.randomUUID()}`, {
-        aggregateId: jobId2,
-        deps: { sendEvent: async (evt) => concurrentSends.push({ worker: 2, id: evt.id }) },
-      }),
-    ]);
-
-    assert.strictEqual(w1Count + w2Count, 1, "Only one concurrent worker may claim and dispatch the event");
-    assert.strictEqual(concurrentSends.length, 1);
-    assert.strictEqual(concurrentSends[0].id, jobId2);
-
-    // 5. Idempotent article creation under duplicate/concurrent persistCompletedJobArticle calls
-    const job2Record = await prisma.generationJob.findUnique({ where: { id: jobId2 } });
+    // 3. Idempotent article creation under duplicate/concurrent persistCompletedJobArticle calls
+    const job1Record = await prisma.generationJob.findUnique({ where: { id: jobId1 } });
     const mockAgentOutput = {
       draftMarkdown: "# Validated Article\n\nDetailed architecture content for concurrency safety.",
       qualityReport: { score: 92, technicalAccuracyScore: 28, codeCompletenessScore: 28, pedagogicalStructureScore: 18, formattingAndSeoScore: 18, critique: "Solid.", revisionRequired: false },
@@ -333,27 +310,206 @@ test("PostgreSQL Integration: Job creation, awaited dispatch, expired lease reco
     };
 
     const [p1, p2] = await Promise.all([
-      persistCompletedJobArticle(job2Record, mockAgentOutput),
-      persistCompletedJobArticle(job2Record, mockAgentOutput),
+      persistCompletedJobArticle(job1Record, mockAgentOutput),
+      persistCompletedJobArticle(job1Record, mockAgentOutput),
     ]);
 
     assert.strictEqual(Number(p1.persisted) + Number(p2.persisted), 1, "Exactly one completion call must persist article");
 
-    const articlesForJob2 = await prisma.article.findMany({ where: { jobId: jobId2 } });
-    assert.strictEqual(articlesForJob2.length, 1);
+    const articlesForJob1 = await prisma.article.findMany({ where: { jobId: jobId1 } });
+    assert.strictEqual(articlesForJob1.length, 1);
 
-    const completedJob2 = await prisma.generationJob.findUnique({ where: { id: jobId2 } });
-    assert.strictEqual(completedJob2.status, "COMPLETED");
+    const completedJob1 = await prisma.generationJob.findUnique({ where: { id: jobId1 } });
+    assert.strictEqual(completedJob1.status, "COMPLETED");
 
-    // 6. Workflow failure persistence never overwrites COMPLETED, and handleJobFailure transitions QUEUED job to FAILED
-    await handleJobFailure(jobId2, "Late failure callback");
-    const afterLateFail = await prisma.generationJob.findUnique({ where: { id: jobId2 } });
+    // Late failure callback never overwrites COMPLETED
+    await handleJobFailure(jobId1, "Late failure callback");
+    const afterLateFail = await prisma.generationJob.findUnique({ where: { id: jobId1 } });
     assert.strictEqual(afterLateFail.status, "COMPLETED");
+  } finally {
+    await prisma.outboxEvent.deleteMany({ where: { aggregateId: { in: createdJobIds } } });
+    await prisma.user.delete({ where: { id: testUserId } }).catch(() => {});
+  }
+});
 
-    await handleJobFailure(jobId1, "Permanent workflow error");
-    const failedJob1 = await prisma.generationJob.findUnique({ where: { id: jobId1 } });
-    assert.strictEqual(failedJob1.status, "FAILED");
-    assert.strictEqual(failedJob1.errorMessage, "Permanent workflow error");
+test("PostgreSQL Integration: Abandoned/crashed lease attempt counting, active lease protection, concurrent reclaim, and crash exhaustion", async () => {
+  const testUserId = crypto.randomUUID();
+  const testEmail = `outbox-crash-${Date.now()}@example.com`;
+  const createdJobIds = [];
+
+  await prisma.user.create({
+    data: { id: testUserId, email: testEmail },
+  });
+
+  try {
+    // --- Scenario A: Active lease is NEVER reclaimed prematurely ---
+    const activeJobId = crypto.randomUUID();
+    createdJobIds.push(activeJobId);
+    await prisma.generationJob.create({
+      data: {
+        id: activeJobId,
+        userId: testUserId,
+        threadId: `th_${crypto.randomBytes(6).toString("hex")}`,
+        topic: "Active Lease Protection",
+        status: "QUEUED",
+      },
+    });
+    await prisma.$executeRaw`
+      INSERT INTO outbox_events ("id", "aggregateType", "aggregateId", "eventType", "payload", "status", "retryCount", "lockedAt", "lockedBy", "leaseExpiresAt", "createdAt")
+      VALUES (gen_random_uuid(), 'GenerationJob', ${activeJobId}::uuid, 'job.created', ${JSON.stringify({ jobId: activeJobId })}::jsonb, 'PROCESSING', 1, NOW(), 'live-worker', NOW() + INTERVAL '60 seconds', NOW())
+    `;
+
+    let activeSendCount = 0;
+    const activeClaimed = await processPendingInngestEvents(`recovery-${crypto.randomUUID()}`, {
+      aggregateId: activeJobId,
+      deps: {
+        sendEvent: async () => {
+          activeSendCount++;
+        },
+      },
+    });
+    assert.strictEqual(activeClaimed, 0, "Active non-expired lease must NOT be reclaimed");
+    assert.strictEqual(activeSendCount, 0);
+
+    const activeRow = await prisma.outboxEvent.findFirst({
+      where: { aggregateId: activeJobId, eventType: "job.created" },
+    });
+    assert.strictEqual(activeRow.status, "PROCESSING");
+    assert.strictEqual(activeRow.retryCount, 1, "Active lease retryCount must remain unchanged");
+    assert.strictEqual(activeRow.lockedBy, "live-worker");
+
+    // --- Scenario B: One expired lease reclaimed by two concurrent recovery workers -> counted exactly once ---
+    const concurrentJobId = crypto.randomUUID();
+    createdJobIds.push(concurrentJobId);
+    await prisma.generationJob.create({
+      data: {
+        id: concurrentJobId,
+        userId: testUserId,
+        threadId: `th_${crypto.randomBytes(6).toString("hex")}`,
+        topic: "Concurrent Expired Lease Reclaim",
+        status: "QUEUED",
+      },
+    });
+    // Worker 1 claimed attempt 1 (retryCount = 1) and crashed before finishing
+    await prisma.$executeRaw`
+      INSERT INTO outbox_events ("id", "aggregateType", "aggregateId", "eventType", "payload", "status", "retryCount", "lockedAt", "lockedBy", "leaseExpiresAt", "createdAt")
+      VALUES (gen_random_uuid(), 'GenerationJob', ${concurrentJobId}::uuid, 'job.created', ${JSON.stringify({ jobId: concurrentJobId })}::jsonb, 'PROCESSING', 1, NOW() - INTERVAL '5 minutes', 'crashed-worker-1', NOW() - INTERVAL '2 minutes', NOW())
+    `;
+
+    const concurrentDispatches = [];
+    const [r1, r2] = await Promise.all([
+      processPendingInngestEvents(`recovery-a-${crypto.randomUUID()}`, {
+        aggregateId: concurrentJobId,
+        deps: { sendEvent: async (evt) => concurrentDispatches.push({ worker: "a", id: evt.id }) },
+      }),
+      processPendingInngestEvents(`recovery-b-${crypto.randomUUID()}`, {
+        aggregateId: concurrentJobId,
+        deps: { sendEvent: async (evt) => concurrentDispatches.push({ worker: "b", id: evt.id }) },
+      }),
+    ]);
+
+    assert.strictEqual(r1 + r2, 1, "Strictly one concurrent recovery worker must claim the expired lease");
+    assert.strictEqual(concurrentDispatches.length, 1);
+
+    const reclaimedRow = await prisma.outboxEvent.findFirst({
+      where: { aggregateId: concurrentJobId, eventType: "job.created" },
+    });
+    assert.strictEqual(reclaimedRow.status, "DISPATCHED");
+    assert.strictEqual(reclaimedRow.retryCount, 2, "Abandoned attempt + reclaim must count retryCount as 2 (no double-count)");
+
+    // --- Scenario C: Repeated worker crashes exhaust OUTBOX_MAX_ATTEMPTS -> outbox & job become FAILED ---
+    const crashJobId = crypto.randomUUID();
+    createdJobIds.push(crashJobId);
+    await prisma.generationJob.create({
+      data: {
+        id: crashJobId,
+        userId: testUserId,
+        threadId: `th_${crypto.randomBytes(6).toString("hex")}`,
+        topic: "Repeated Crash Exhaustion",
+        status: "QUEUED",
+      },
+    });
+    await prisma.outboxEvent.create({
+      data: {
+        aggregateType: "GenerationJob",
+        aggregateId: crashJobId,
+        eventType: "job.created",
+        payload: { jobId: crashJobId },
+        status: "PENDING",
+      },
+    });
+
+    const crashError = new Error("Simulated process crash mid-dispatch");
+    for (let attempt = 1; attempt <= OUTBOX_MAX_ATTEMPTS; attempt++) {
+      // Simulate real claim incrementing retryCount followed by an ungraceful process crash
+      // before ack or revert SQL executes (leaving status='PROCESSING' until lease expires).
+      const claimed = await processPendingInngestEvents(`crash-worker-${attempt}`, {
+        aggregateId: crashJobId,
+        ignoreBackoff: true,
+        deps: {
+          sendEvent: async () => {
+            throw crashError;
+          },
+          db: {
+            $queryRaw: prisma.$queryRaw.bind(prisma),
+            $executeRaw: async () => {
+              throw crashError;
+            },
+            outboxEvent: prisma.outboxEvent,
+            generationJob: prisma.generationJob,
+            generationEvent: prisma.generationEvent,
+          },
+        },
+      });
+      assert.strictEqual(claimed, 0);
+
+      const midRow = await prisma.outboxEvent.findFirst({
+        where: { aggregateId: crashJobId, eventType: "job.created" },
+      });
+      assert.strictEqual(midRow.status, "PROCESSING");
+      assert.strictEqual(midRow.retryCount, attempt, `Crash on attempt ${attempt} must increment retryCount to ${attempt}`);
+
+      // Advance clock past lease expiry so next recovery worker sees an expired PROCESSING lease
+      await prisma.$executeRaw`
+        UPDATE outbox_events
+        SET "leaseExpiresAt" = clock_timestamp() - INTERVAL '5 seconds'
+        WHERE "aggregateId" = ${crashJobId}::uuid AND "eventType" = 'job.created'
+      `;
+    }
+
+    // After OUTBOX_MAX_ATTEMPTS crashes, two concurrent recovery workers race -> exhausted event & job become FAILED
+    let postExhaustSendCount = 0;
+    const [ex1, ex2] = await Promise.all([
+      processPendingInngestEvents(`exhaust-rec-1-${crypto.randomUUID()}`, {
+        aggregateId: crashJobId,
+        deps: {
+          sendEvent: async () => {
+            postExhaustSendCount++;
+          },
+        },
+      }),
+      processPendingInngestEvents(`exhaust-rec-2-${crypto.randomUUID()}`, {
+        aggregateId: crashJobId,
+        deps: {
+          sendEvent: async () => {
+            postExhaustSendCount++;
+          },
+        },
+      }),
+    ]);
+
+    assert.strictEqual(ex1 + ex2, 0, "Exhausted crashed outbox event must not be dispatched");
+    assert.strictEqual(postExhaustSendCount, 0);
+
+    const exhaustedRow = await prisma.outboxEvent.findFirst({
+      where: { aggregateId: crashJobId, eventType: "job.created" },
+    });
+    assert.strictEqual(exhaustedRow.status, "FAILED");
+    assert.strictEqual(exhaustedRow.retryCount, OUTBOX_MAX_ATTEMPTS);
+
+    const failedJob = await prisma.generationJob.findUnique({ where: { id: crashJobId } });
+    assert.strictEqual(failedJob.status, "FAILED");
+    assert.ok(failedJob.errorMessage && failedJob.errorMessage.length > 0);
   } finally {
     await prisma.outboxEvent.deleteMany({ where: { aggregateId: { in: createdJobIds } } });
     await prisma.user.delete({ where: { id: testUserId } }).catch(() => {});

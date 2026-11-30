@@ -78,28 +78,33 @@ function resolveDeps(overrides?: Partial<InngestDispatcherDeps>): InngestDispatc
 }
 
 /**
- * Reclaims expired PROCESSING job.created outbox leases that have already exhausted retries.
+ * Reclaims expired PROCESSING job.created outbox leases that have already exhausted all attempts.
+ * Uses FOR UPDATE SKIP LOCKED so concurrent recovery workers never double-process an exhausted event.
  */
 async function failExhaustedExpiredOutboxEvents(deps: InngestDispatcherDeps): Promise<void> {
   const exhaustedEvents = await deps.db.$queryRaw<OutboxEvent[]>`
     UPDATE outbox_events
     SET "status" = 'FAILED'::"OutboxStatus",
-        "retryCount" = "retryCount" + 1,
         "lockedAt" = NULL,
         "lockedBy" = NULL,
         "leaseExpiresAt" = NULL,
-        "errorMessage" = COALESCE("errorMessage", 'Outbox dispatch worker crashed or timed out on final attempt.')
-    WHERE "eventType" = 'job.created'
-      AND "status" = 'PROCESSING'
-      AND "leaseExpiresAt" < clock_timestamp()
-      AND "retryCount" + 1 >= ${OUTBOX_MAX_ATTEMPTS}
+        "errorMessage" = COALESCE("errorMessage", 'Outbox dispatch worker crashed or timed out after maximum attempts.')
+    WHERE id IN (
+      SELECT id FROM outbox_events
+      WHERE "eventType" = 'job.created'
+        AND "status" = 'PROCESSING'
+        AND "leaseExpiresAt" < clock_timestamp()
+        AND "retryCount" >= ${OUTBOX_MAX_ATTEMPTS}
+      FOR UPDATE SKIP LOCKED
+      LIMIT 10
+    )
     RETURNING *;
   `;
 
   for (const event of exhaustedEvents) {
     await deps.markJobFailed(
       event.aggregateId,
-      event.errorMessage || "Failed to dispatch job event after maximum retries."
+      event.errorMessage || `Outbox dispatch exhausted (${event.retryCount} attempts).`
     );
   }
 }
@@ -108,7 +113,8 @@ async function failExhaustedExpiredOutboxEvents(deps: InngestDispatcherDeps): Pr
  * Inngest Outbox Dispatcher
  * Subscribes strictly to eventType = 'job.created'.
  * - Atomically claims PENDING events (respecting backoff) and expired PROCESSING leases via SKIP LOCKED.
- * - Enforces worker lease fencing on DISPATCHED completion.
+ * - Increments retryCount atomically on every claim so abandoned/crashed attempts always consume a retry.
+ * - Enforces worker lease fencing on DISPATCHED completion and failure updates.
  * - Applies bounded exponential backoff on transient failures and terminal FAILED state after max attempts.
  */
 export async function processPendingInngestEvents(
@@ -125,11 +131,13 @@ export async function processPendingInngestEvents(
   const aggregateId = options?.aggregateId;
   const ignoreBackoff = options?.ignoreBackoff ?? false;
 
-  // Atomic claim of eligible job.created events ONLY (SKIP LOCKED)
+  // Atomic claim of eligible job.created events ONLY (SKIP LOCKED).
+  // Increments retryCount on claim so crashed/timed-out workers cannot bypass OUTBOX_MAX_ATTEMPTS.
   const events = aggregateId
     ? await deps.db.$queryRaw<OutboxEvent[]>`
         UPDATE outbox_events
         SET "status" = 'PROCESSING',
+            "retryCount" = "retryCount" + 1,
             "lockedAt" = clock_timestamp(),
             "lockedBy" = ${workerId},
             "leaseExpiresAt" = clock_timestamp() + (${OUTBOX_LEASE_SECONDS} * INTERVAL '1 second')
@@ -151,6 +159,7 @@ export async function processPendingInngestEvents(
     : await deps.db.$queryRaw<OutboxEvent[]>`
         UPDATE outbox_events
         SET "status" = 'PROCESSING',
+            "retryCount" = "retryCount" + 1,
             "lockedAt" = clock_timestamp(),
             "lockedBy" = ${workerId},
             "leaseExpiresAt" = clock_timestamp() + (${OUTBOX_LEASE_SECONDS} * INTERVAL '1 second')
@@ -203,44 +212,44 @@ export async function processPendingInngestEvents(
       }
     } catch (err: any) {
       const errorMsg = err?.message || "Failed to dispatch to Inngest";
-      const nextRetryCount = (event.retryCount ?? 0) + 1;
+      const attemptsUsed = event.retryCount ?? 1;
       console.error(
-        `[Inngest Dispatcher] Error dispatching event ${event.id} (attempt ${nextRetryCount}/${OUTBOX_MAX_ATTEMPTS}):`,
+        `[Inngest Dispatcher] Error dispatching event ${event.id} (attempt ${attemptsUsed}/${OUTBOX_MAX_ATTEMPTS}):`,
         err
       );
 
-      if (nextRetryCount >= OUTBOX_MAX_ATTEMPTS) {
+      if (attemptsUsed >= OUTBOX_MAX_ATTEMPTS) {
         const failedRows = await deps.db.$executeRaw`
           UPDATE outbox_events
           SET "status" = 'FAILED'::"OutboxStatus",
-              "retryCount" = ${nextRetryCount},
               "errorMessage" = ${errorMsg},
               "lockedAt" = NULL,
               "lockedBy" = NULL,
               "leaseExpiresAt" = NULL
           WHERE id = ${event.id}::uuid
             AND "eventType" = 'job.created'
+            AND "status" = 'PROCESSING'
             AND "lockedBy" = ${workerId}
         `.catch(() => 0);
 
         if (failedRows > 0) {
           await deps.markJobFailed(
             event.aggregateId,
-            `Outbox dispatch exhausted (${nextRetryCount} attempts): ${errorMsg}`
+            `Outbox dispatch exhausted (${attemptsUsed} attempts): ${errorMsg}`
           );
         }
       } else {
-        const backoffSeconds = computeOutboxBackoffSeconds(nextRetryCount);
+        const backoffSeconds = computeOutboxBackoffSeconds(attemptsUsed);
         await deps.db.$executeRaw`
           UPDATE outbox_events
           SET "status" = 'PENDING',
-              "retryCount" = ${nextRetryCount},
               "errorMessage" = ${errorMsg},
               "lockedAt" = NULL,
               "lockedBy" = NULL,
               "leaseExpiresAt" = clock_timestamp() + (${backoffSeconds} * INTERVAL '1 second')
           WHERE id = ${event.id}::uuid
             AND "eventType" = 'job.created'
+            AND "status" = 'PROCESSING'
             AND "lockedBy" = ${workerId}
         `.catch(() => {});
       }
