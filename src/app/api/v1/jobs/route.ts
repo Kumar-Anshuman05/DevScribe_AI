@@ -4,7 +4,7 @@ import crypto from "crypto";
 import prisma from "@/lib/prisma";
 import { resolveUserAuth } from "@/lib/auth/resolveAuth";
 import { processWithIdempotency } from "@/lib/idempotency/guard";
-import { processPendingInngestEvents } from "@/lib/outbox/inngestDispatcher";
+import { dispatchJobOutboxEvent } from "@/lib/outbox/inngestDispatcher";
 import { ApiError } from "@/lib/api/error";
 
 const createJobSchema = z.object({
@@ -131,10 +131,32 @@ export async function POST(req: NextRequest) {
       }
     );
 
-    // Trigger immediate outbox dispatch (non-blocking)
-    processPendingInngestEvents(`worker-${Date.now()}`).catch((err) =>
-      console.error("Immediate Inngest outbox dispatch error:", err)
-    );
+    // Ensure job.created outbox event is durably handed off to Inngest strictly AFTER commit
+    const committedJobId = (idempotencyResult.payload as any)?.data?.jobId;
+    if (committedJobId) {
+      const dispatchResult = await dispatchJobOutboxEvent(committedJobId, {
+        inlineRetries: 1,
+        retryDelayMs: 500,
+      });
+
+      if (!dispatchResult.dispatched) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: {
+              code: "DISPATCH_TEMPORARILY_UNAVAILABLE",
+              message:
+                "Generation job was persisted, but workflow dispatch failed temporarily. Retry with the same Idempotency-Key or allow background recovery.",
+              details: {
+                jobId: committedJobId,
+                error: dispatchResult.errorMessage,
+              },
+            },
+          },
+          { status: 503 }
+        );
+      }
+    }
 
     return NextResponse.json(idempotencyResult.payload, {
       status: idempotencyResult.statusCode,

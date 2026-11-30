@@ -141,6 +141,142 @@ export async function handleJobFailure(jobId: string, errorMsg: string) {
   }
 }
 
+/**
+ * Atomically transitions a non-terminal job to COMPLETED / COMPLETED_WITH_WARNINGS,
+ * inserts at most one Article, and commits the deduplicated job.completed OutboxEvent.
+ */
+export async function persistCompletedJobArticle(
+  job: {
+    id: string;
+    userId: string;
+    topic: string;
+    contentType: any;
+    primaryLanguage: string | null;
+    frameworks: string[];
+  },
+  agentOutput: {
+    draftMarkdown?: string | null;
+    qualityReport?: { score: number; [key: string]: any } | null;
+    outline?: { title?: string; summary?: string } | null;
+    research?: any;
+    revisionCount?: number;
+  }
+): Promise<{ persisted: boolean; terminalStatus: "COMPLETED" | "COMPLETED_WITH_WARNINGS" }> {
+  const markdown = agentOutput.draftMarkdown;
+  if (!markdown || !markdown.trim()) {
+    throw new Error("WORKFLOW_EXECUTION_ERROR: Pipeline generated an empty draft article.");
+  }
+
+  if (!agentOutput.qualityReport || typeof agentOutput.qualityReport.score !== "number") {
+    throw new Error("WORKFLOW_EXECUTION_ERROR: Pipeline completed without a valid QualityReport.");
+  }
+
+  const qualityScore = agentOutput.qualityReport.score;
+  const terminalStatus = qualityScore >= 85 ? "COMPLETED" : "COMPLETED_WITH_WARNINGS";
+  const wordCount = markdown.split(/\s+/).filter(Boolean).length;
+  const readingTimeMinutes = Math.max(1, Math.round(wordCount / 200));
+
+  const slugBase = job.topic
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/(^-|-$)+/g, "");
+  const slug = `${slugBase}-${job.id.slice(0, 8)}`;
+
+  let persisted = false;
+
+  await prisma.$transaction(async (tx) => {
+    // Atomic conditional transition: only transition if not already terminal (COMPLETED, COMPLETED_WITH_WARNINGS, FAILED)
+    const updateResult = await tx.generationJob.updateMany({
+      where: {
+        id: job.id,
+        status: {
+          notIn: ["COMPLETED", "COMPLETED_WITH_WARNINGS", "FAILED"],
+        },
+      },
+      data: {
+        status: terminalStatus,
+        progress: 100,
+        revisionCount: agentOutput.revisionCount || 0,
+        completedAt: new Date(),
+      },
+    });
+
+    if (updateResult.count === 0) {
+      // Late completion: Job is already FAILED, or already COMPLETED by another execution.
+      // A late completion must NEVER overwrite a failed job or duplicate the article!
+      console.warn(
+        `[Inngest Generation Workflow] Ignored late completion for job ${job.id}; job is already terminal.`
+      );
+      return;
+    }
+
+    // 2. Insert Article (idempotent guard on unique jobId)
+    let article = await tx.article.findUnique({
+      where: { jobId: job.id },
+    });
+
+    if (!article) {
+      article = await tx.article.create({
+        data: {
+          jobId: job.id,
+          userId: job.userId,
+          title: agentOutput.outline?.title || job.topic,
+          slug,
+          summary: agentOutput.outline?.summary || `Technical deep dive into ${job.topic}`,
+          metaDescription: (agentOutput.outline?.summary || `Technical guide on ${job.topic}`).slice(0, 160),
+          contentMarkdown: markdown,
+          tags: [job.contentType, job.primaryLanguage, ...(job.frameworks || [])].filter(Boolean) as string[],
+          qualityScore,
+          qualityReport: (agentOutput.qualityReport as any) || {},
+          groundingMetadata: (agentOutput.research as any) || {},
+          wordCount,
+          readingTimeMinutes,
+        },
+      });
+    }
+
+    // 3. Atomically commit Webhook OutboxEvent (idempotent with P2002 handling)
+    const existingOutbox = await tx.outboxEvent.findFirst({
+      where: {
+        aggregateType: "GenerationJob",
+        aggregateId: job.id,
+        eventType: "job.completed",
+      },
+    });
+
+    if (!existingOutbox) {
+      try {
+        await tx.outboxEvent.create({
+          data: {
+            aggregateType: "GenerationJob",
+            aggregateId: job.id,
+            eventType: "job.completed",
+            payload: {
+              jobId: job.id,
+              articleId: article.id,
+              slug: article.slug,
+              title: article.title,
+              qualityScore: article.qualityScore,
+              status: terminalStatus,
+              wordCount: article.wordCount,
+              completedAt: new Date().toISOString(),
+            },
+            status: "PENDING",
+          },
+        });
+      } catch (err: any) {
+        if (err.code !== "P2002") {
+          throw err;
+        }
+      }
+    }
+
+    persisted = true;
+  }, { maxWait: 15000, timeout: 30000 });
+
+  return { persisted, terminalStatus };
+}
+
 export const generationWorkflow = inngest.createFunction(
   {
     id: "generate-technical-article",
@@ -178,7 +314,11 @@ export const generationWorkflow = inngest.createFunction(
         throw new NonRetriableError(`GenerationJob ${jobId} not found in database.`);
       }
 
-      if (existingJob.status === "COMPLETED" || existingJob.status === "COMPLETED_WITH_WARNINGS") {
+      if (
+        existingJob.status === "COMPLETED" ||
+        existingJob.status === "COMPLETED_WITH_WARNINGS" ||
+        existingJob.status === "FAILED"
+      ) {
         return existingJob;
       }
 
@@ -192,8 +332,12 @@ export const generationWorkflow = inngest.createFunction(
       });
     });
 
-    if (job.status === "COMPLETED" || job.status === "COMPLETED_WITH_WARNINGS") {
-      return { status: "ALREADY_COMPLETED", jobId: job.id };
+    if (
+      job.status === "COMPLETED" ||
+      job.status === "COMPLETED_WITH_WARNINGS" ||
+      job.status === "FAILED"
+    ) {
+      return { status: "ALREADY_TERMINAL", terminalStatus: job.status, jobId: job.id };
     }
 
     // Step 2: Execute LangGraph Multi-Agent Workflow
@@ -254,108 +398,8 @@ export const generationWorkflow = inngest.createFunction(
     });
 
     // Step 3: Atomic Transaction — Insert Article + Update Job + Commit Webhook OutboxEvent
-    await step.run("persist-article-and-outbox", async () => {
-      const markdown = agentOutput.draftMarkdown;
-      if (!markdown || !markdown.trim()) {
-        throw new Error("WORKFLOW_EXECUTION_ERROR: Pipeline generated an empty draft article.");
-      }
-
-      if (!agentOutput.qualityReport || typeof agentOutput.qualityReport.score !== "number") {
-        throw new Error("WORKFLOW_EXECUTION_ERROR: Pipeline completed without a valid QualityReport.");
-      }
-
-      const qualityScore = agentOutput.qualityReport.score;
-      const terminalStatus = qualityScore >= 85 ? "COMPLETED" : "COMPLETED_WITH_WARNINGS";
-      const wordCount = markdown.split(/\s+/).filter(Boolean).length;
-      const readingTimeMinutes = Math.max(1, Math.round(wordCount / 200));
-
-      const slugBase = job.topic
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, "-")
-        .replace(/(^-|-$)+/g, "");
-      const slug = `${slugBase}-${job.id.slice(0, 8)}`;
-
-      await prisma.$transaction(async (tx) => {
-        // Atomic conditional transition: only transition if not already terminal (COMPLETED, COMPLETED_WITH_WARNINGS, FAILED)
-        const updateResult = await tx.generationJob.updateMany({
-          where: {
-            id: job.id,
-            status: {
-              notIn: ["COMPLETED", "COMPLETED_WITH_WARNINGS", "FAILED"],
-            },
-          },
-          data: {
-            status: terminalStatus,
-            progress: 100,
-            revisionCount: agentOutput.revisionCount || 0,
-            completedAt: new Date(),
-          },
-        });
-
-        if (updateResult.count === 0) {
-          // Late completion: Job is already FAILED, or already COMPLETED by another execution.
-          // A late completion must NEVER overwrite a failed job!
-          console.warn(
-            `[Inngest Generation Workflow] Ignored late completion for job ${job.id}; job is already terminal.`
-          );
-          return;
-        }
-
-        // 2. Insert Article
-        const article = await tx.article.create({
-          data: {
-            jobId: job.id,
-            userId: job.userId,
-            title: agentOutput.outline?.title || job.topic,
-            slug,
-            summary: agentOutput.outline?.summary || `Technical deep dive into ${job.topic}`,
-            metaDescription: (agentOutput.outline?.summary || `Technical guide on ${job.topic}`).slice(0, 160),
-            contentMarkdown: markdown,
-            tags: [job.contentType, job.primaryLanguage, ...(job.frameworks || [])].filter(Boolean) as string[],
-            qualityScore,
-            qualityReport: (agentOutput.qualityReport as any) || {},
-            groundingMetadata: (agentOutput.research as any) || {},
-            wordCount,
-            readingTimeMinutes,
-          },
-        });
-
-        // 3. Atomically commit Webhook OutboxEvent (idempotent with P2002 handling)
-        const existingOutbox = await tx.outboxEvent.findFirst({
-          where: {
-            aggregateType: "GenerationJob",
-            aggregateId: job.id,
-            eventType: "job.completed",
-          },
-        });
-
-        if (!existingOutbox) {
-          try {
-            await tx.outboxEvent.create({
-              data: {
-                aggregateType: "GenerationJob",
-                aggregateId: job.id,
-                eventType: "job.completed",
-                payload: {
-                  jobId: job.id,
-                  articleId: article.id,
-                  slug: article.slug,
-                  title: article.title,
-                  qualityScore: article.qualityScore,
-                  status: terminalStatus,
-                  wordCount: article.wordCount,
-                  completedAt: new Date().toISOString(),
-                },
-                status: "PENDING",
-              },
-            });
-          } catch (err: any) {
-            if (err.code !== "P2002") {
-              throw err;
-            }
-          }
-        }
-      }, { maxWait: 15000, timeout: 30000 });
+    const persistenceResult = await step.run("persist-article-and-outbox", async () => {
+      return persistCompletedJobArticle(job, agentOutput);
     });
 
     // Step 4: Trigger Outbound Webhook Delivery Dispatcher
@@ -364,6 +408,6 @@ export const generationWorkflow = inngest.createFunction(
       await processPendingWebhookDeliveries(workerId);
     });
 
-    return { success: true, jobId: job.id, status: "COMPLETED" };
+    return { success: true, jobId: job.id, status: persistenceResult.terminalStatus };
   }
 );
