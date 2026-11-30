@@ -1,5 +1,6 @@
 import type { ArticleStateType } from "./state";
-import { executeGroqCompletion, groqConfig } from "../groq/config";
+import { executeGroqForAgent } from "../groq/config";
+import { resolveAgentModelPolicy } from "../groq/models";
 
 export const WRITER_SYSTEM_PROMPT = `You are the Content Writer Agent for DevScribe AI, an elite software engineering author.
 Your objective is to produce production-grade, publication-ready technical blog posts and step-by-step programming tutorials.
@@ -14,8 +15,9 @@ MANDATORY EDITORIAL STANDARDS:
 
 export async function contentWriterAgentNode(state: ArticleStateType): Promise<Partial<ArticleStateType>> {
   const startedAt = Date.now();
+  const modelPolicy = resolveAgentModelPolicy("writer");
   console.log(
-    `[Content Writer Agent] START jobId=${state.jobId} topic="${state.topic}" revision=${state.revisionCount} model=${groqConfig.reasoningModel}`
+    `[Content Writer Agent] START jobId=${state.jobId} topic="${state.topic}" revision=${state.revisionCount} model=${modelPolicy.primaryModel}`
   );
 
   if (!state.outline || !state.outline.sections || state.outline.sections.length === 0) {
@@ -26,9 +28,20 @@ export async function contentWriterAgentNode(state: ArticleStateType): Promise<P
   const feedbackContext = isRevision
     ? `\nCRITICAL EDITORIAL REVISION FEEDBACK (Score: ${state.qualityReport?.score}/100):\n` +
     `Critique: ${state.qualityReport?.critique}\n` +
-    `Required Fixes:\n${(state.qualityReport?.actionableFeedback || []).map((f) => `- ${f}`).join("\n")}\n` +
-    `Code Syntax Issues:\n${(state.codeValidation?.syntaxErrors || []).map((e) => `- ${e}`).join("\n")}\n`
+    `Required Fixes:\n${(state.qualityReport?.actionableFeedback || []).slice(0, 8).map((f) => `- ${f}`).join("\n")}\n` +
+    `Code Syntax Issues:\n${(state.codeValidation?.syntaxErrors || []).slice(0, 8).map((e) => `- ${e}`).join("\n")}\n`
     : "";
+
+  // Compact research payload avoids repeating bulky external snippets under 8K TPM limits
+  const compactResearch = {
+    findings: state.research?.findings || "",
+    libraries: state.research?.libraries || [],
+    sources: (state.research?.sources || []).slice(0, 5).map((source) => ({
+      title: source.title,
+      url: source.url,
+      ...(source.snippet ? { snippet: source.snippet.slice(0, 220) } : {}),
+    })),
+  };
 
   const prompt = `Topic: ${state.topic}
 Content Type: ${state.contentType}
@@ -43,21 +56,21 @@ Structured Outline:
 ${JSON.stringify(state.outline, null, 2)}
 
 Grounding Research & Libraries:
-${JSON.stringify(state.research, null, 2)}
+${JSON.stringify(compactResearch, null, 2)}
 ${feedbackContext}
 
 Write the complete, publication-grade markdown article now:`;
 
   try {
-    const completion = await executeGroqCompletion(
+    const { completion } = await executeGroqForAgent(
+      "writer",
       {
-        model: groqConfig.reasoningModel,
         messages: [
           { role: "system", content: WRITER_SYSTEM_PROMPT },
           { role: "user", content: prompt },
         ],
-        temperature: 0.4,
-        max_tokens: 3200,
+        temperature: modelPolicy.temperature,
+        max_tokens: modelPolicy.maxTokens,
       },
       { requestName: "content_writer_agent" }
     );

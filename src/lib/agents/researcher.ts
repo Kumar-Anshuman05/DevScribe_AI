@@ -1,6 +1,7 @@
 import { researchDataSchema } from "./state";
 import type { ArticleStateType, ResearchData } from "./state";
-import { callGroqJson, groqConfig } from "../groq/config";
+import { callGroqAgentJson, groqConfig } from "../groq/config";
+import { resolveAgentModelPolicy } from "../groq/models";
 import { executeSearch } from "../search/search";
 
 export const RESEARCH_SYSTEM_PROMPT = `You are the Research Agent for DevScribe AI, an elite technical content platform.
@@ -26,7 +27,8 @@ Output your response strictly in valid JSON format:
 
 export async function researchAgentNode(state: ArticleStateType): Promise<Partial<ArticleStateType>> {
   const startedAt = Date.now();
-  console.log(`[Research Agent] START jobId=${state.jobId} topic="${state.topic}" model=${groqConfig.fastModel}`);
+  const modelPolicy = resolveAgentModelPolicy("researcher");
+  console.log(`[Research Agent] START jobId=${state.jobId} topic="${state.topic}" model=${modelPolicy.primaryModel}`);
 
   // Step 1: Perform independent web search / grounding retrieval (DuckDuckGo / Tavily)
   const searchQuery = `${state.topic} ${state.primaryLanguage || ""} ${state.frameworks.join(" ")} documentation best practices`;
@@ -46,12 +48,11 @@ ${searchResult.findingsSummary}
 Conduct technical research and return the JSON object:`;
 
   try {
-    const parsedJson = await callGroqJson({
-      model: groqConfig.fastModel,
+    const parsedJson = await callGroqAgentJson("researcher", {
       systemPrompt: RESEARCH_SYSTEM_PROMPT,
       userPrompt: prompt,
-      temperature: 0.2,
-      maxTokens: 2500,
+      temperature: modelPolicy.temperature,
+      maxTokens: modelPolicy.maxTokens,
       requestName: "research_agent",
     });
 

@@ -1,4 +1,5 @@
 import prisma from "@/lib/prisma";
+import type { GroqCallTelemetry } from "../groq/config";
 import {
   type InstrumentedNodeKey,
   MAX_PRE_PERSIST_PROGRESS,
@@ -23,7 +24,36 @@ export interface NodeTelemetryContext {
   revisionCount?: number;
   durationMs?: number;
   error?: unknown;
+  llmCalls?: GroqCallTelemetry[];
   db?: TelemetryDbClient;
+}
+
+function summarizeLlmTelemetry(llmCalls?: GroqCallTelemetry[]) {
+  if (!llmCalls || llmCalls.length === 0) {
+    return { inputTokens: null, outputTokens: null, llmCalls: undefined };
+  }
+
+  let inputSum = 0;
+  let outputSum = 0;
+  let hasInput = false;
+  let hasOutput = false;
+
+  for (const call of llmCalls) {
+    if (typeof call.promptTokens === "number") {
+      inputSum += call.promptTokens;
+      hasInput = true;
+    }
+    if (typeof call.completionTokens === "number") {
+      outputSum += call.completionTokens;
+      hasOutput = true;
+    }
+  }
+
+  return {
+    inputTokens: hasInput ? inputSum : null,
+    outputTokens: hasOutput ? outputSum : null,
+    llmCalls,
+  };
 }
 
 export interface TelemetryOutcome {
@@ -248,17 +278,21 @@ export async function recordNodeComplete(
       typeof ctx.durationMs === "number" && Number.isFinite(ctx.durationMs)
         ? Math.max(0, Math.round(ctx.durationMs))
         : null;
+    const tokenSummary = summarizeLlmTelemetry(ctx.llmCalls);
 
     await db.generationEvent.create({
       data: {
         jobId: ctx.jobId,
         agentName: ctx.nodeName,
         eventType: "NODE_COMPLETED",
+        inputTokens: tokenSummary.inputTokens,
+        outputTokens: tokenSummary.outputTokens,
         durationMs: safeDurationMs,
         stateSnapshot: {
           stage: target.stage,
           progress: Math.max(job.progress ?? 0, target.progress),
           revisionCount: safeRevision,
+          ...(tokenSummary.llmCalls ? { llmCalls: tokenSummary.llmCalls } : {}),
         },
       },
     });
@@ -309,18 +343,22 @@ export async function recordNodeFailure(
       typeof ctx.durationMs === "number" && Number.isFinite(ctx.durationMs)
         ? Math.max(0, Math.round(ctx.durationMs))
         : null;
+    const tokenSummary = summarizeLlmTelemetry(ctx.llmCalls);
 
     await db.generationEvent.create({
       data: {
         jobId: ctx.jobId,
         agentName: ctx.nodeName,
         eventType: "NODE_FAILED",
+        inputTokens: tokenSummary.inputTokens,
+        outputTokens: tokenSummary.outputTokens,
         durationMs: safeDurationMs,
         errorMessage,
         stateSnapshot: {
           stage: target.stage,
           progress: job.progress ?? target.progress,
           revisionCount: safeRevision,
+          ...(tokenSummary.llmCalls ? { llmCalls: tokenSummary.llmCalls } : {}),
         },
       },
     });

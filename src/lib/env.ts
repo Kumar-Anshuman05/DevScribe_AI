@@ -15,7 +15,13 @@ const envSchema = z.object({
   // Groq API
   GROQ_API_KEY: z.string().min(1, "GROQ_API_KEY is required"),
   GROQ_MODEL_FAST: z.string().default("openai/gpt-oss-20b"),
-  GROQ_MODEL_REASONING: z.string().default("openai/gpt-oss-20b"),
+  GROQ_MODEL_REASONING: z.string().default("openai/gpt-oss-120b"),
+  GROQ_MODEL_RESEARCHER: z.string().optional(),
+  GROQ_MODEL_PLANNER: z.string().optional(),
+  GROQ_MODEL_WRITER: z.string().optional(),
+  GROQ_MODEL_CODE_VALIDATOR: z.string().optional(),
+  GROQ_MODEL_REVIEWER: z.string().optional(),
+  GROQ_ENABLE_PREVIEW_FALLBACK: z.string().optional(),
 
   // Search & Grounding
   RESEARCH_SEARCH_PROVIDER: z.enum(["duckduckgo", "tavily"]).default("duckduckgo"),

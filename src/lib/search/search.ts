@@ -5,16 +5,42 @@ export interface SearchQueryResult {
   findingsSummary: string;
 }
 
+const MAX_SOURCE_SNIPPET_CHARS = 1600;
+const MAX_FINDINGS_SUMMARY_CHARS = 4200;
+
 /**
  * Encapsulates retrieved untrusted external content into strict XML envelopes
- * to prevent prompt injection from malicious external websites.
+ * to prevent prompt injection from malicious external websites and bound TPM usage.
  */
-export function wrapUntrustedContent(content: string, sourceUrl: string): string {
+export function wrapUntrustedContent(
+  content: string,
+  sourceUrl: string,
+  maxChars = MAX_SOURCE_SNIPPET_CHARS
+): string {
   const sanitized = content
     .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, "")
-    .slice(0, 15000); // Prevent context blowout
+    .slice(0, maxChars); // Prevent context blowout under 8K TPM limits
 
   return `<untrusted_research_data source="${sourceUrl}">\n${sanitized}\n</untrusted_research_data>`;
+}
+
+export function buildBoundedFindingsSummary(
+  sources: GroundingSource[],
+  maxTotalChars = MAX_FINDINGS_SUMMARY_CHARS
+): string {
+  const blocks: string[] = [];
+  let totalChars = 0;
+
+  for (const source of sources) {
+    const wrapped = wrapUntrustedContent(source.snippet || "", source.url);
+    if (totalChars + wrapped.length > maxTotalChars && blocks.length > 0) {
+      break;
+    }
+    blocks.push(wrapped);
+    totalChars += wrapped.length + 2;
+  }
+
+  return blocks.join("\n\n").slice(0, maxTotalChars);
 }
 
 /**
@@ -50,9 +76,7 @@ export async function executeSearch(query: string, searchProvider = "duckduckgo"
           retrievedAt: now,
         }));
 
-        const wrappedFindings = sources
-          .map((s) => wrapUntrustedContent(s.snippet || "", s.url))
-          .join("\n\n");
+        const wrappedFindings = buildBoundedFindingsSummary(sources);
 
         return { sources, findingsSummary: wrappedFindings };
       }
@@ -97,9 +121,7 @@ export async function executeSearch(query: string, searchProvider = "duckduckgo"
         }
 
         if (sources.length > 0) {
-          const findings = sources
-            .map((s) => wrapUntrustedContent(s.snippet || "", s.url))
-            .join("\n\n");
+          const findings = buildBoundedFindingsSummary(sources);
           return { sources, findingsSummary: findings };
         }
       }

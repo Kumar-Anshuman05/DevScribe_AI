@@ -7,6 +7,8 @@ import { contentWriterAgentNode } from "./writer";
 import { validateArticleCode } from "./codeValidator";
 import { qualityReviewerAgentNode } from "./reviewer";
 import { getSafeCheckpointer } from "./checkpointer";
+import { runWithLlmTelemetryCollector } from "../groq/config";
+import { resolveAgentModelPolicy } from "../groq/models";
 import type { InstrumentedNodeKey } from "./progress";
 import {
   recordNodeStart,
@@ -52,41 +54,49 @@ export function withNodeTelemetry(
       db,
     });
 
-    try {
-      const result = await nodeFn(state);
-      const completedRevision =
-        typeof result?.revisionCount === "number"
-          ? result.revisionCount
-          : startTelemetryRevision;
+    const execution = await runWithLlmTelemetryCollector(() => nodeFn(state));
 
-      await recordNodeComplete({
-        jobId: state.jobId,
-        nodeName,
-        revisionCount: completedRevision,
-        durationMs: Date.now() - startedAt,
-        db,
-      });
-
-      return result;
-    } catch (error) {
+    if (execution.error !== undefined) {
       await recordNodeFailure({
         jobId: state.jobId,
         nodeName,
         revisionCount: startTelemetryRevision,
         durationMs: Date.now() - startedAt,
-        error,
+        error: execution.error,
+        llmCalls: execution.llmCalls,
         db,
       });
-      throw error;
+      throw execution.error;
     }
+
+    const result = execution.result!;
+    const completedRevision =
+      typeof result?.revisionCount === "number"
+        ? result.revisionCount
+        : startTelemetryRevision;
+
+    await recordNodeComplete({
+      jobId: state.jobId,
+      nodeName,
+      revisionCount: completedRevision,
+      durationMs: Date.now() - startedAt,
+      llmCalls: execution.llmCalls,
+      db,
+    });
+
+    return result;
   };
 }
 
 /**
  * Code Validation Node: runs deterministic AST syntax checks on the draft markdown.
+ * Model registry assignment is retained for future targeted validation without unconditional LLM calls.
  */
 async function codeValidationNode(state: ArticleStateType): Promise<Partial<ArticleStateType>> {
-  console.log(`[Code Validator Node] Validating code snippets for topic: "${state.topic}"`);
+  const modelPolicy = resolveAgentModelPolicy("code_validator");
+  console.log(
+    `[Code Validator Node] Validating code snippets for topic: "${state.topic}" (configuredModel=${modelPolicy.primaryModel}, engine=deterministic-ast)`
+  );
   const markdown = state.draftMarkdown || "";
   const validationResult = validateArticleCode(markdown);
 

@@ -1,12 +1,27 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { Groq } from "groq-sdk";
+import {
+  GROQ_MODEL_IDS,
+  type AgentRole,
+  type AgentModelPolicy,
+  resolveAgentModelPolicy,
+} from "./models";
+import {
+  DEFAULT_TOTAL_WAIT_BUDGET_MS,
+  GroqModelRateLimiter,
+  type HeaderLike,
+  estimateMessagesTokens,
+  resolveRetryAfterWaitMs,
+  sharedGroqRateLimiter,
+} from "./rateLimiter";
 
-export const GROQ_REQUEST_TIMEOUT_MS = 75_000; // 75s bounded timeout (within 60-90s target)
+export const GROQ_REQUEST_TIMEOUT_MS = 75_000; // 75s bounded timeout
 export const GROQ_MAX_RATE_LIMIT_BACKOFF_MS = 65_000;
 
 export const groqConfig = {
   apiKey: process.env.GROQ_API_KEY || "",
-  fastModel: process.env.GROQ_MODEL_FAST || "openai/gpt-oss-20b",
-  reasoningModel: process.env.GROQ_MODEL_REASONING || "openai/gpt-oss-20b",
+  fastModel: process.env.GROQ_MODEL_FAST || GROQ_MODEL_IDS.GPT_OSS_20B,
+  reasoningModel: process.env.GROQ_MODEL_REASONING || GROQ_MODEL_IDS.GPT_OSS_120B,
   searchProvider: process.env.RESEARCH_SEARCH_PROVIDER || "duckduckgo",
   requestTimeoutMs: GROQ_REQUEST_TIMEOUT_MS,
 };
@@ -22,7 +37,7 @@ export function getGroqClient(): Groq {
     groqClientInstance = new Groq({
       apiKey,
       timeout: GROQ_REQUEST_TIMEOUT_MS,
-      maxRetries: 0, // Retries are explicitly bounded in executeGroqCompletion
+      maxRetries: 0, // Retries are explicitly bounded in Groq execution helpers
     });
   }
   return groqClientInstance;
@@ -30,92 +45,543 @@ export function getGroqClient(): Groq {
 
 export const groqClient = getGroqClient();
 
-function getRetryAfterMs(err: any): number {
-  const msg = err?.error?.message || err?.message || "";
-  const match = msg.match(/try again in ([\d.]+)s/i);
-  if (match && match[1]) {
-    const parsedMs = Math.ceil(parseFloat(match[1]) + 2) * 1000;
-    return Math.min(parsedMs, GROQ_MAX_RATE_LIMIT_BACKOFF_MS);
+export interface GroqCallTelemetry {
+  agentRole: AgentRole | "health" | "legacy";
+  configuredModel: string;
+  actualModel: string;
+  fallbackUsed: boolean;
+  fallbackAttempts: string[];
+  promptTokens: number | null;
+  completionTokens: number | null;
+  totalTokens: number | null;
+  reasoningTokens: number | null;
+  latencyMs: number;
+  retryCount: number;
+  rateLimitErrors: number;
+  error?: string;
+}
+
+const llmTelemetryStorage = new AsyncLocalStorage<GroqCallTelemetry[]>();
+
+/**
+ * Runs an async operation within an isolated LLM telemetry collector so node instrumentation
+ * captures exact model, fallback, and token metrics without altering agent return signatures.
+ */
+export async function runWithLlmTelemetryCollector<T>(
+  fn: () => Promise<T>
+): Promise<{ result?: T; error?: unknown; llmCalls: GroqCallTelemetry[] }> {
+  const collector: GroqCallTelemetry[] = [];
+  return llmTelemetryStorage.run(collector, async () => {
+    try {
+      const result = await fn();
+      return { result, llmCalls: collector };
+    } catch (error) {
+      return { error, llmCalls: collector };
+    }
+  });
+}
+
+function recordUsageTelemetry(telemetry: GroqCallTelemetry): void {
+  const collector = llmTelemetryStorage.getStore();
+  if (collector) {
+    collector.push(telemetry);
   }
-  return 25_000;
+
+  // Strictly log non-sensitive operational metrics only (never API keys, env, or prompts)
+  console.log(
+    `[Groq Usage Telemetry] ${JSON.stringify({
+      agentRole: telemetry.agentRole,
+      configuredModel: telemetry.configuredModel,
+      actualModel: telemetry.actualModel,
+      fallbackUsed: telemetry.fallbackUsed,
+      fallbackAttempts: telemetry.fallbackAttempts,
+      promptTokens: telemetry.promptTokens,
+      completionTokens: telemetry.completionTokens,
+      totalTokens: telemetry.totalTokens,
+      reasoningTokens: telemetry.reasoningTokens,
+      latencyMs: telemetry.latencyMs,
+      retryCount: telemetry.retryCount,
+      rateLimitErrors: telemetry.rateLimitErrors,
+      ...(telemetry.error ? { error: telemetry.error } : {}),
+    })}`
+  );
 }
 
 export type GroqChatCompletionParams = Parameters<Groq["chat"]["completions"]["create"]>[0];
+
+export interface GroqClientLike {
+  chat: {
+    completions: {
+      create: (
+        params: any,
+        options?: { timeout?: number; signal?: AbortSignal }
+      ) => Promise<any>;
+    };
+  };
+}
 
 export interface GroqExecutionOptions {
   requestName?: string;
   timeoutMs?: number;
   maxAttempts?: number;
+  agentRole?: AgentRole | "health" | "legacy";
+  rateLimiter?: GroqModelRateLimiter;
+  client?: GroqClientLike;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+export interface GroqAgentExecutionOptions {
+  requestName?: string;
+  timeoutMs?: number;
+  maxAttemptsPerModel?: number;
+  maxTotalWaitMs?: number;
+  allowFallback?: boolean;
+  envSource?: Record<string, string | undefined>;
+  rateLimiter?: GroqModelRateLimiter;
+  client?: GroqClientLike;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+export interface GroqExecutionResult {
+  completion: Groq.Chat.ChatCompletion;
+  telemetry: GroqCallTelemetry;
+}
+
+type GroqErrorKind =
+  | "AUTH_ERROR"
+  | "BAD_REQUEST"
+  | "JSON_VALIDATE_FAILED"
+  | "PAYLOAD_TOO_LARGE"
+  | "RATE_LIMIT"
+  | "MODEL_UNAVAILABLE"
+  | "TIMEOUT"
+  | "TRANSIENT";
+
+export function classifyGroqError(err: any): {
+  kind: GroqErrorKind;
+  status: number | string;
+  isTimeout: boolean;
+  eligibleForFallback: boolean;
+} {
+  const msg = String(err?.error?.message || err?.message || err || "");
+  const code = String(err?.error?.code || err?.code || "");
+  const isTimeout =
+    err?.name === "AbortError" ||
+    err?.name === "APIConnectionTimeoutError" ||
+    /aborted|timeout/i.test(msg);
+
+  const status: number | string = err?.status ?? (isTimeout ? "TIMEOUT" : "UNKNOWN");
+
+  if (status === 401 || status === 403) {
+    return { kind: "AUTH_ERROR", status, isTimeout: false, eligibleForFallback: false };
+  }
+
+  if (status === 400) {
+    const isJsonValidate =
+      code === "json_validate_failed" || msg.includes("json_validate_failed");
+    return {
+      kind: isJsonValidate ? "JSON_VALIDATE_FAILED" : "BAD_REQUEST",
+      status,
+      isTimeout: false,
+      eligibleForFallback: false,
+    };
+  }
+
+  if (status === 413) {
+    return { kind: "PAYLOAD_TOO_LARGE", status, isTimeout: false, eligibleForFallback: false };
+  }
+
+  if (status === 429) {
+    return { kind: "RATE_LIMIT", status, isTimeout: false, eligibleForFallback: true };
+  }
+
+  if (
+    status === 404 ||
+    code === "model_not_found" ||
+    code === "model_decommissioned" ||
+    /model_not_found|does not exist|decommissioned/i.test(msg)
+  ) {
+    return { kind: "MODEL_UNAVAILABLE", status, isTimeout: false, eligibleForFallback: true };
+  }
+
+  if (isTimeout) {
+    return { kind: "TIMEOUT", status: "TIMEOUT", isTimeout: true, eligibleForFallback: true };
+  }
+
+  return { kind: "TRANSIENT", status, isTimeout: false, eligibleForFallback: true };
+}
+
+function getErrorHeaders(err: any): HeaderLike {
+  return err?.headers ?? err?.response?.headers ?? null;
+}
+
+async function invokeSingleModelCompletion(
+  client: GroqClientLike,
+  params: GroqChatCompletionParams,
+  timeoutMs: number
+): Promise<{ completion: Groq.Chat.ChatCompletion; headers: HeaderLike }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const call = client.chat.completions.create(params, {
+      timeout: timeoutMs,
+      signal: controller.signal,
+    }) as any;
+
+    if (call && typeof call.withResponse === "function") {
+      const { data, response } = await call.withResponse();
+      return {
+        completion: data as Groq.Chat.ChatCompletion,
+        headers: response?.headers ?? null,
+      };
+    }
+
+    const resolved = (await call) as any;
+    if (resolved && typeof resolved.withResponse === "function") {
+      const { data, response } = await resolved.withResponse();
+      return {
+        completion: data as Groq.Chat.ChatCompletion,
+        headers: response?.headers ?? null,
+      };
+    }
+
+    return { completion: resolved as Groq.Chat.ChatCompletion, headers: null };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function extractUsageTokens(completion: Groq.Chat.ChatCompletion) {
+  const usage = completion.usage as any;
+  return {
+    promptTokens: typeof usage?.prompt_tokens === "number" ? usage.prompt_tokens : null,
+    completionTokens: typeof usage?.completion_tokens === "number" ? usage.completion_tokens : null,
+    totalTokens: typeof usage?.total_tokens === "number" ? usage.total_tokens : null,
+    reasoningTokens:
+      typeof usage?.completion_tokens_details?.reasoning_tokens === "number"
+        ? usage.completion_tokens_details.reasoning_tokens
+        : null,
+  };
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /**
- * Resilient Groq Chat Completion with strict 75s request timeout,
- * bounded 429 Rate Limit backoff (max 2 attempts), and start/completion/duration/error logging.
+ * Executes a Groq completion for an assigned AgentRole using the centralized model registry,
+ * per-model concurrency serialization, header-driven pacing/retry-after backoff, and
+ * strictly bounded non-recursive fallback chains.
+ */
+export async function executeGroqForAgent(
+  role: AgentRole,
+  params: Omit<GroqChatCompletionParams, "model"> & { model?: string },
+  options: GroqAgentExecutionOptions = {}
+): Promise<GroqExecutionResult> {
+  const policy: AgentModelPolicy = resolveAgentModelPolicy(role, options.envSource);
+  const configuredModel = params.model || policy.primaryModel;
+  const candidateModels = [
+    configuredModel,
+    ...(options.allowFallback === false ? [] : policy.fallbackModels),
+  ];
+
+  const client = options.client ?? (getGroqClient() as unknown as GroqClientLike);
+  const rateLimiter = options.rateLimiter ?? sharedGroqRateLimiter;
+  const sleep = options.sleep ?? defaultSleep;
+  const timeoutMs = options.timeoutMs ?? GROQ_REQUEST_TIMEOUT_MS;
+  const maxAttemptsPerModel = options.maxAttemptsPerModel ?? 2;
+  const requestName = options.requestName || `${role}_completion`;
+
+  let remainingWaitBudgetMs = options.maxTotalWaitMs ?? DEFAULT_TOTAL_WAIT_BUDGET_MS;
+  const overallStart = Date.now();
+  const attemptedModels = new Set<string>();
+  const fallbackAttempts: string[] = [];
+
+  let retryCount = 0;
+  let rateLimitErrors = 0;
+  let lastError: any = null;
+  let lastAttemptedModel = configuredModel;
+
+  for (const model of candidateModels) {
+    if (attemptedModels.has(model)) {
+      continue;
+    }
+    attemptedModels.add(model);
+    lastAttemptedModel = model;
+
+    if (model !== configuredModel) {
+      fallbackAttempts.push(model);
+    }
+
+    const maxTokens = (params.max_tokens as number | undefined) ?? policy.maxTokens;
+    const estimatedRequiredTokens =
+      estimateMessagesTokens(params.messages as Array<{ content?: unknown }>) + maxTokens;
+
+    const outcome = await rateLimiter.runSerialized(model, async () => {
+      const pacing = await rateLimiter.waitForCapacity(
+        model,
+        estimatedRequiredTokens,
+        remainingWaitBudgetMs
+      );
+      if (!pacing.canProceed) {
+        return {
+          ok: false as const,
+          error: new Error(
+            `GROQ_RATE_LIMIT_BUDGET_EXCEEDED: Model ${model} requires ${pacing.neededWaitMs}ms reset exceeding remaining wait budget (${remainingWaitBudgetMs}ms).`
+          ),
+          skipToFallback: true,
+        };
+      }
+      remainingWaitBudgetMs = Math.max(0, remainingWaitBudgetMs - pacing.waitedMs);
+
+      for (let attempt = 1; attempt <= maxAttemptsPerModel; attempt++) {
+        const attemptStart = Date.now();
+        console.log(
+          `[Groq Request Start] role=${role} op=${requestName} model=${model} attempt=${attempt}/${maxAttemptsPerModel} max_tokens=${maxTokens}`
+        );
+
+        try {
+          const { completion, headers } = await invokeSingleModelCompletion(
+            client,
+            {
+              ...params,
+              model,
+              max_tokens: maxTokens,
+              temperature: params.temperature ?? policy.temperature,
+            } as GroqChatCompletionParams,
+            timeoutMs
+          );
+
+          rateLimiter.recordResponseHeaders(model, headers);
+          const usage = extractUsageTokens(completion);
+          const latencyMs = Date.now() - overallStart;
+
+          const telemetry: GroqCallTelemetry = {
+            agentRole: role,
+            configuredModel,
+            actualModel: model,
+            fallbackUsed: model !== configuredModel,
+            fallbackAttempts: [...fallbackAttempts],
+            ...usage,
+            latencyMs,
+            retryCount,
+            rateLimitErrors,
+          };
+
+          recordUsageTelemetry(telemetry);
+          return { ok: true as const, completion, telemetry };
+        } catch (err: any) {
+          const durationMs = Date.now() - attemptStart;
+          const classification = classifyGroqError(err);
+
+          console.error(
+            `[Groq Request Error] role=${role} op=${requestName} model=${model} attempt=${attempt}/${maxAttemptsPerModel} durationMs=${durationMs} status=${classification.status} kind=${classification.kind}`
+          );
+
+          if (!classification.eligibleForFallback) {
+            if (classification.kind === "AUTH_ERROR") {
+              return {
+                ok: false as const,
+                fatal: true,
+                error: new Error(
+                  `GROQ_AUTH_ERROR: Authentication/authorization failed (${classification.status}): ${err?.message || "Unauthorized"}`
+                ),
+              };
+            }
+            if (classification.kind === "PAYLOAD_TOO_LARGE") {
+              return {
+                ok: false as const,
+                fatal: true,
+                error: new Error(
+                  `GROQ_PAYLOAD_TOO_LARGE: Request exceeded Groq model TPM/payload limit (${err?.message || statusErrorText(classification.status)})`
+                ),
+              };
+            }
+            return { ok: false as const, fatal: true, error: err };
+          }
+
+          if (classification.kind === "RATE_LIMIT") {
+            rateLimitErrors += 1;
+            const waitMs = rateLimiter.recordRateLimitError(
+              model,
+              getErrorHeaders(err),
+              err?.message,
+              attempt
+            );
+
+            if (attempt < maxAttemptsPerModel && waitMs <= remainingWaitBudgetMs) {
+              remainingWaitBudgetMs -= waitMs;
+              retryCount += 1;
+              console.warn(
+                `[Groq Rate Limit] role=${role} op=${requestName} model=${model} waiting ${waitMs}ms before retry (${attempt}/${maxAttemptsPerModel}).`
+              );
+              await sleep(waitMs);
+              continue;
+            }
+            return { ok: false as const, error: err, skipToFallback: true };
+          }
+
+          if (classification.kind === "MODEL_UNAVAILABLE") {
+            return { ok: false as const, error: err, skipToFallback: true };
+          }
+
+          // Transient 5xx / timeout / network error: brief bounded retry if budget allows
+          const transientBackoffMs = 1_500;
+          if (attempt < maxAttemptsPerModel && transientBackoffMs <= remainingWaitBudgetMs) {
+            remainingWaitBudgetMs -= transientBackoffMs;
+            retryCount += 1;
+            await sleep(transientBackoffMs);
+            continue;
+          }
+
+          const finalErr =
+            classification.kind === "TIMEOUT"
+              ? new Error(`GROQ_TIMEOUT: op=${requestName} model=${model} timed out after ${timeoutMs}ms`)
+              : err;
+          return { ok: false as const, error: finalErr, skipToFallback: true };
+        }
+      }
+
+      return {
+        ok: false as const,
+        error: new Error(`Groq (${requestName}) exhausted attempts on model ${model}.`),
+        skipToFallback: true,
+      };
+    });
+
+    if (outcome.ok) {
+      return {
+        completion: outcome.completion,
+        telemetry: outcome.telemetry,
+      };
+    }
+
+    lastError = outcome.error;
+
+    if (outcome.fatal) {
+      recordUsageTelemetry({
+        agentRole: role,
+        configuredModel,
+        actualModel: model,
+        fallbackUsed: model !== configuredModel,
+        fallbackAttempts: [...fallbackAttempts],
+        promptTokens: null,
+        completionTokens: null,
+        totalTokens: null,
+        reasoningTokens: null,
+        latencyMs: Date.now() - overallStart,
+        retryCount,
+        rateLimitErrors,
+        error: lastError?.message || String(lastError),
+      });
+      throw lastError;
+    }
+  }
+
+  recordUsageTelemetry({
+    agentRole: role,
+    configuredModel,
+    actualModel: lastAttemptedModel,
+    fallbackUsed: fallbackAttempts.length > 0,
+    fallbackAttempts: [...fallbackAttempts],
+    promptTokens: null,
+    completionTokens: null,
+    totalTokens: null,
+    reasoningTokens: null,
+    latencyMs: Date.now() - overallStart,
+    retryCount,
+    rateLimitErrors,
+    error: lastError?.message || "All configured Groq model candidates failed",
+  });
+
+  throw (
+    lastError ||
+    new Error(`Groq (${requestName}) failed after exhausting primary and fallback models.`)
+  );
+}
+
+function statusErrorText(status: number | string): string {
+  return `status ${status}`;
+}
+
+/**
+ * Legacy-compatible Groq Chat Completion wrapper with bounded timeouts,
+ * header-aware 429 retry-after backoff, and usage telemetry.
  */
 export async function executeGroqCompletion(
   params: GroqChatCompletionParams,
   options: GroqExecutionOptions = {}
 ): Promise<Groq.Chat.ChatCompletion> {
-  const groq = getGroqClient();
+  const client = options.client ?? (getGroqClient() as unknown as GroqClientLike);
+  const rateLimiter = options.rateLimiter ?? sharedGroqRateLimiter;
+  const sleep = options.sleep ?? defaultSleep;
   const maxAttempts = options.maxAttempts ?? 2;
   const timeoutMs = options.timeoutMs ?? GROQ_REQUEST_TIMEOUT_MS;
   const requestName = options.requestName || "groq_completion";
+  const agentRole = options.agentRole ?? "legacy";
+  const model = String(params.model);
+  const start = Date.now();
 
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const attemptStart = Date.now();
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let retryCount = 0;
+  let rateLimitErrors = 0;
 
-    console.log(
-      `[Groq Request Start] op=${requestName} model=${params.model} attempt=${attempt}/${maxAttempts} max_tokens=${params.max_tokens ?? "default"} timeoutMs=${timeoutMs}`
-    );
+  return rateLimiter.runSerialized(model, async () => {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const { completion, headers } = await invokeSingleModelCompletion(client, params, timeoutMs);
+        rateLimiter.recordResponseHeaders(model, headers);
+        const usage = extractUsageTokens(completion);
 
-    try {
-      const completion = (await groq.chat.completions.create(params, {
-        timeout: timeoutMs,
-        signal: controller.signal,
-      })) as Groq.Chat.ChatCompletion;
+        recordUsageTelemetry({
+          agentRole,
+          configuredModel: model,
+          actualModel: model,
+          fallbackUsed: false,
+          fallbackAttempts: [],
+          ...usage,
+          latencyMs: Date.now() - start,
+          retryCount,
+          rateLimitErrors,
+        });
+        return completion;
+      } catch (err: any) {
+        const classification = classifyGroqError(err);
 
-      const durationMs = Date.now() - attemptStart;
-      console.log(
-        `[Groq Request Complete] op=${requestName} model=${params.model} durationMs=${durationMs} promptTokens=${completion.usage?.prompt_tokens ?? "?"} completionTokens=${completion.usage?.completion_tokens ?? "?"}`
-      );
-      return completion;
-    } catch (err: any) {
-      const durationMs = Date.now() - attemptStart;
-      const isTimeout = err?.name === "AbortError" || err?.name === "APIConnectionTimeoutError" || /aborted|timeout/i.test(err?.message || "");
-      const status = err?.status ?? (isTimeout ? "TIMEOUT" : "UNKNOWN");
+        if (classification.kind === "PAYLOAD_TOO_LARGE") {
+          throw new Error(
+            `GROQ_PAYLOAD_TOO_LARGE: Request exceeded Groq model TPM/payload limit (${err.message})`
+          );
+        }
 
-      console.error(
-        `[Groq Request Error] op=${requestName} model=${params.model} attempt=${attempt}/${maxAttempts} durationMs=${durationMs} status=${status} error=${err?.message || String(err)}`
-      );
+        if (classification.kind === "RATE_LIMIT") {
+          rateLimitErrors += 1;
+          const waitMs = rateLimiter.recordRateLimitError(
+            model,
+            getErrorHeaders(err),
+            err?.message,
+            attempt
+          );
+          if (attempt < maxAttempts) {
+            retryCount += 1;
+            console.warn(
+              `[Groq Rate Limit] op=${requestName} 429 TPM limit reached. Backing off for ${waitMs / 1000}s (Attempt ${attempt}/${maxAttempts})...`
+            );
+            await sleep(waitMs);
+            continue;
+          }
+        }
 
-      if (err?.status === 413) {
-        throw new Error(
-          `GROQ_PAYLOAD_TOO_LARGE: Request exceeded Groq model TPM/payload limit (${err.message})`
-        );
+        if (classification.kind === "TIMEOUT") {
+          throw new Error(`GROQ_TIMEOUT: op=${requestName} timed out after ${timeoutMs}ms`);
+        }
+
+        throw err;
       }
-
-      if (err?.status === 429 && attempt < maxAttempts) {
-        const waitMs = getRetryAfterMs(err);
-        console.warn(
-          `[Groq Rate Limit] op=${requestName} 429 TPM limit reached. Backing off for ${waitMs / 1000}s (Attempt ${attempt}/${maxAttempts})...`
-        );
-        await new Promise((resolve) => setTimeout(resolve, waitMs));
-        continue;
-      }
-
-      if (isTimeout) {
-        throw new Error(`GROQ_TIMEOUT: op=${requestName} timed out after ${timeoutMs}ms`);
-      }
-
-      throw err;
-    } finally {
-      clearTimeout(timer);
     }
-  }
 
-  throw new Error(`Groq completion (${requestName}) failed after ${maxAttempts} bounded attempts.`);
+    throw new Error(`Groq completion (${requestName}) failed after ${maxAttempts} bounded attempts.`);
+  });
 }
 
 /**
@@ -233,34 +699,36 @@ export interface CallGroqJsonOptions {
   timeoutMs?: number;
 }
 
-/**
- * Resilient Groq JSON completion caller.
- * Handles both strict json_object mode and regex extraction fallback only on JSON validation failure.
- * Enforces bounded timeouts and fails fast on 413 or timeout errors.
- */
-export async function callGroqJson(options: CallGroqJsonOptions): Promise<any> {
-  const maxTokens = options.maxTokens || 2500;
-  const temperature = options.temperature ?? 0.2;
-  const requestName = options.requestName || "groq_json";
-  const timeoutMs = options.timeoutMs ?? GROQ_REQUEST_TIMEOUT_MS;
+export interface CallGroqAgentJsonOptions extends Omit<CallGroqJsonOptions, "model"> {
+  model?: string;
+  allowFallback?: boolean;
+  envSource?: Record<string, string | undefined>;
+  rateLimiter?: GroqModelRateLimiter;
+  client?: GroqClientLike;
+  sleep?: (ms: number) => Promise<void>;
+}
 
-  // Attempt 1: Strict JSON Object mode
+async function runJsonWithStrictFallback(
+  runner: (
+    messages: Groq.Chat.ChatCompletionMessageParam[],
+    useStrictJsonFormat: boolean,
+    suffix: string
+  ) => Promise<Groq.Chat.ChatCompletion>,
+  systemPrompt: string,
+  userPrompt: string,
+  requestName: string
+): Promise<any> {
   try {
-    const completion = await executeGroqCompletion(
-      {
-        model: options.model,
-        messages: [
-          {
-            role: "system",
-            content: `${options.systemPrompt}\n\nCRITICAL: Respond ONLY with a valid JSON object. Do not wrap in markdown or backticks.`,
-          },
-          { role: "user", content: options.userPrompt },
-        ],
-        response_format: { type: "json_object" },
-        temperature,
-        max_tokens: maxTokens,
-      },
-      { requestName: `${requestName}_strict`, timeoutMs }
+    const completion = await runner(
+      [
+        {
+          role: "system",
+          content: `${systemPrompt}\n\nCRITICAL: Respond ONLY with a valid JSON object. Do not wrap in markdown or backticks.`,
+        },
+        { role: "user", content: userPrompt },
+      ],
+      true,
+      `${requestName}_strict`
     );
 
     const content = completion.choices[0]?.message?.content?.trim();
@@ -268,11 +736,8 @@ export async function callGroqJson(options: CallGroqJsonOptions): Promise<any> {
       return extractAndParseJson(content);
     }
   } catch (err: any) {
-    const isJsonValidationError =
-      err?.status === 400 &&
-      (err?.error?.code === "json_validate_failed" || err?.message?.includes("json_validate_failed"));
-
-    if (!isJsonValidationError) {
+    const classification = classifyGroqError(err);
+    if (classification.kind !== "JSON_VALIDATE_FAILED") {
       throw err;
     }
 
@@ -280,21 +745,16 @@ export async function callGroqJson(options: CallGroqJsonOptions): Promise<any> {
       `[Groq JSON Caller] op=${requestName} strict JSON validation failed (${err.message}). Retrying once without response_format constraint...`
     );
 
-    // Attempt 2: Flexible extraction without response_format constraint (only for json_validate_failed)
-    const fallbackCompletion = await executeGroqCompletion(
-      {
-        model: options.model,
-        messages: [
-          {
-            role: "system",
-            content: `${options.systemPrompt}\n\nIMPORTANT: Return ONLY the JSON object. Do not include introductory or concluding commentary.`,
-          },
-          { role: "user", content: options.userPrompt },
-        ],
-        temperature,
-        max_tokens: maxTokens,
-      },
-      { requestName: `${requestName}_fallback`, timeoutMs }
+    const fallbackCompletion = await runner(
+      [
+        {
+          role: "system",
+          content: `${systemPrompt}\n\nIMPORTANT: Return ONLY the JSON object. Do not include introductory or concluding commentary.`,
+        },
+        { role: "user", content: userPrompt },
+      ],
+      false,
+      `${requestName}_json_fallback`
     );
 
     const fallbackContent = fallbackCompletion.choices[0]?.message?.content?.trim();
@@ -304,4 +764,73 @@ export async function callGroqJson(options: CallGroqJsonOptions): Promise<any> {
   }
 
   throw new Error(`Groq (${requestName}) failed to return a valid JSON response.`);
+}
+
+/**
+ * Agent-aware resilient Groq JSON caller using the centralized model registry and bounded fallback.
+ */
+export async function callGroqAgentJson(
+  role: AgentRole,
+  options: CallGroqAgentJsonOptions
+): Promise<any> {
+  const policy = resolveAgentModelPolicy(role, options.envSource);
+  const maxTokens = options.maxTokens ?? policy.maxTokens;
+  const temperature = options.temperature ?? policy.temperature;
+  const requestName = options.requestName || `${role}_json`;
+  const timeoutMs = options.timeoutMs ?? GROQ_REQUEST_TIMEOUT_MS;
+
+  return runJsonWithStrictFallback(
+    async (messages, useStrictJsonFormat, opName) => {
+      const { completion } = await executeGroqForAgent(
+        role,
+        {
+          model: options.model,
+          messages,
+          ...(useStrictJsonFormat ? { response_format: { type: "json_object" } } : {}),
+          temperature,
+          max_tokens: maxTokens,
+        },
+        {
+          requestName: opName,
+          timeoutMs,
+          allowFallback: options.allowFallback,
+          envSource: options.envSource,
+          rateLimiter: options.rateLimiter,
+          client: options.client,
+          sleep: options.sleep,
+        }
+      );
+      return completion;
+    },
+    options.systemPrompt,
+    options.userPrompt,
+    requestName
+  );
+}
+
+/**
+ * Legacy-compatible Resilient Groq JSON completion caller.
+ */
+export async function callGroqJson(options: CallGroqJsonOptions): Promise<any> {
+  const maxTokens = options.maxTokens || 2500;
+  const temperature = options.temperature ?? 0.2;
+  const requestName = options.requestName || "groq_json";
+  const timeoutMs = options.timeoutMs ?? GROQ_REQUEST_TIMEOUT_MS;
+
+  return runJsonWithStrictFallback(
+    (messages, useStrictJsonFormat, opName) =>
+      executeGroqCompletion(
+        {
+          model: options.model,
+          messages,
+          ...(useStrictJsonFormat ? { response_format: { type: "json_object" } } : {}),
+          temperature,
+          max_tokens: maxTokens,
+        },
+        { requestName: opName, timeoutMs }
+      ),
+    options.systemPrompt,
+    options.userPrompt,
+    requestName
+  );
 }

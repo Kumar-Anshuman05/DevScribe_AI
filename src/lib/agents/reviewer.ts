@@ -1,6 +1,7 @@
 import { qualityReportSchema } from "./state";
 import type { ArticleStateType, QualityReport } from "./state";
-import { callGroqJson, groqConfig } from "../groq/config";
+import { callGroqAgentJson } from "../groq/config";
+import { resolveAgentModelPolicy } from "../groq/models";
 
 export const REVIEWER_SYSTEM_PROMPT = `You are the Lead Technical Reviewer and Quality Auditor for DevScribe AI.
 Your responsibility is to strictly evaluate the draft technical article against an enterprise 100-point quality rubric:
@@ -36,10 +37,26 @@ Output strictly as a valid JSON object matching this schema:
   ]
 }`;
 
+export function boundDraftForReview(draftMarkdown: string, maxDraftChars: number): string {
+  if (draftMarkdown.length <= maxDraftChars) {
+    return draftMarkdown;
+  }
+
+  const headChars = Math.floor(maxDraftChars * 0.77);
+  const tailChars = Math.max(500, maxDraftChars - headChars - 120);
+  const omittedChars = draftMarkdown.length - headChars - tailChars;
+  return (
+    `${draftMarkdown.slice(0, headChars)}` +
+    `\n\n[...${omittedChars} middle chars omitted for 8K TPM budget; total ${draftMarkdown.length} chars...]\n\n` +
+    `${draftMarkdown.slice(-tailChars)}`
+  );
+}
+
 export async function qualityReviewerAgentNode(state: ArticleStateType): Promise<Partial<ArticleStateType>> {
   const startedAt = Date.now();
+  const modelPolicy = resolveAgentModelPolicy("reviewer");
   console.log(
-    `[Quality Reviewer Agent] START jobId=${state.jobId} topic="${state.topic}" revision=${state.revisionCount} model=${groqConfig.reasoningModel}`
+    `[Quality Reviewer Agent] START jobId=${state.jobId} topic="${state.topic}" revision=${state.revisionCount} model=${modelPolicy.primaryModel}`
   );
 
   if (!state.draftMarkdown || !state.draftMarkdown.trim()) {
@@ -48,14 +65,11 @@ export async function qualityReviewerAgentNode(state: ArticleStateType): Promise
 
   const codeAuditInfo = state.codeValidation?.allValid
     ? "Automated Code Validation: ALL code snippets passed AST syntax parsing successfully."
-    : `Automated Code Validation: Syntax errors detected in code blocks:\n${(state.codeValidation?.syntaxErrors || []).join("\n")}`;
+    : `Automated Code Validation: Syntax errors detected in code blocks:\n${(state.codeValidation?.syntaxErrors || []).slice(0, 10).join("\n")}`;
 
-  // Bound draft payload to fit comfortably within Groq TPM limits alongside system prompt + maxTokens
-  const maxDraftChars = 16000;
-  const draftForAudit =
-    state.draftMarkdown.length > maxDraftChars
-      ? `${state.draftMarkdown.slice(0, maxDraftChars)}\n\n[Truncated for TPM limit check; total length ${state.draftMarkdown.length} chars]`
-      : state.draftMarkdown;
+  // Bound draft payload to fit comfortably within 8K TPM alongside system prompt + maxTokens
+  const maxDraftChars = modelPolicy.maxDraftChars ?? 11000;
+  const draftForAudit = boundDraftForReview(state.draftMarkdown, maxDraftChars);
 
   const prompt = `Topic: ${state.topic}
 Content Type: ${state.contentType}
@@ -71,12 +85,11 @@ ${draftForAudit}
 Evaluate the article against the 100-point rubric and output the JSON evaluation report:`;
 
   try {
-    const parsedJson = await callGroqJson({
-      model: groqConfig.reasoningModel,
+    const parsedJson = await callGroqAgentJson("reviewer", {
       systemPrompt: REVIEWER_SYSTEM_PROMPT,
       userPrompt: prompt,
-      temperature: 0.2,
-      maxTokens: 1500,
+      temperature: modelPolicy.temperature,
+      maxTokens: modelPolicy.maxTokens,
       requestName: "quality_reviewer_agent",
     });
 

@@ -1,6 +1,7 @@
 import { structuredOutlineSchema } from "./state";
 import type { ArticleStateType, StructuredOutline } from "./state";
-import { callGroqJson, groqConfig } from "../groq/config";
+import { callGroqAgentJson } from "../groq/config";
+import { resolveAgentModelPolicy } from "../groq/models";
 
 export const PLANNING_SYSTEM_PROMPT = `You are the Planning Agent for DevScribe AI, a technical pedagogy and curriculum architect.
 Your mission is to design a publication-grade outline for technical articles and programming tutorials.
@@ -33,7 +34,8 @@ Output must strictly conform to this JSON schema:
 
 export async function planningAgentNode(state: ArticleStateType): Promise<Partial<ArticleStateType>> {
   const startedAt = Date.now();
-  console.log(`[Planning Agent] START jobId=${state.jobId} topic="${state.topic}" model=${groqConfig.fastModel}`);
+  const modelPolicy = resolveAgentModelPolicy("planner");
+  console.log(`[Planning Agent] START jobId=${state.jobId} topic="${state.topic}" model=${modelPolicy.primaryModel}`);
 
   if (!state.research || !state.research.findings?.trim()) {
     throw new Error(`PLANNING_AGENT_ERROR: Cannot generate outline for topic '${state.topic}' without valid preceding research findings.`);
@@ -54,12 +56,11 @@ ${state.research.findings}
 Create the comprehensive structured outline JSON:`;
 
   try {
-    const parsedJson = await callGroqJson({
-      model: groqConfig.fastModel,
+    const parsedJson = await callGroqAgentJson("planner", {
       systemPrompt: PLANNING_SYSTEM_PROMPT,
       userPrompt: prompt,
-      temperature: 0.3,
-      maxTokens: 2500,
+      temperature: modelPolicy.temperature,
+      maxTokens: modelPolicy.maxTokens,
       requestName: "planning_agent",
     });
 
