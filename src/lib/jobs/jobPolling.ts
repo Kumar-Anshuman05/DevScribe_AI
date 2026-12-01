@@ -284,3 +284,79 @@ export class JobTelemetryController<TJob extends { status: string }> {
     }
   }
 }
+
+export interface PendingIdempotencyEntry {
+  payloadKey: string;
+  idempotencyKey: string;
+}
+
+export function resolvePendingIdempotencyEntry(
+  current: PendingIdempotencyEntry | null,
+  payloadKey: string,
+  createKey: () => string = () => `idemp_${crypto.randomUUID()}`
+): PendingIdempotencyEntry {
+  if (current && current.payloadKey === payloadKey) {
+    return current;
+  }
+  return {
+    payloadKey,
+    idempotencyKey: createKey(),
+  };
+}
+
+export function extractValidatedCreatedJobId(payload: unknown): string | null {
+  const candidate = (payload as { data?: { jobId?: unknown } } | null)?.data?.jobId;
+  if (typeof candidate !== "string") {
+    return null;
+  }
+  const trimmed = candidate.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Submits a generation job with payload-scoped Idempotency-Key persistence.
+ * Clears pending key only after verifying a valid non-empty data.jobId in the response.
+ */
+export async function submitGenerationJobRequest(options: {
+  payload: unknown;
+  pendingRef: { current: PendingIdempotencyEntry | null };
+  fetcher?: (url: string, init?: RequestInit) => Promise<Response>;
+  createKey?: () => string;
+}): Promise<string> {
+  const payloadKey = JSON.stringify(options.payload);
+  const entry = resolvePendingIdempotencyEntry(
+    options.pendingRef.current,
+    payloadKey,
+    options.createKey
+  );
+  options.pendingRef.current = entry;
+
+  const doFetch = options.fetcher ?? ((url, init) => fetch(url, init));
+  const response = await doFetch("/api/v1/jobs", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Idempotency-Key": entry.idempotencyKey,
+    },
+    body: payloadKey,
+  });
+
+  let data: any = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+
+  if (!response.ok) {
+    throw new Error(data?.error?.message || "Failed to submit generation job.");
+  }
+
+  const jobId = extractValidatedCreatedJobId(data);
+  if (!jobId) {
+    throw new Error("Server returned a response without a valid jobId. Please retry.");
+  }
+
+  options.pendingRef.current = null;
+  return jobId;
+}

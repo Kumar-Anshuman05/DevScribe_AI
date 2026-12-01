@@ -641,3 +641,77 @@ test("9. Previously loaded job receiving unexpected 404 keeps job and telemetry 
 
   controller.dispose();
 });
+
+
+test("10. Client submit helper preserves pending Idempotency-Key on malformed/missing jobId 2xx responses and clears only on valid jobId", async () => {
+  const pendingRef = { current: null };
+  const sentHeaders = [];
+  let keyCounter = 0;
+  const createKey = () => `idemp_test_${++keyCounter}`;
+
+  const payload = {
+    topic: "Safe Idempotency Client Retry",
+    contentType: "TUTORIAL",
+  };
+
+  let mode = "missing_job_id";
+  const fetcher = async (_url, init) => {
+    sentHeaders.push(init.headers["Idempotency-Key"]);
+    if (mode === "missing_job_id") {
+      return jsonResponse({ success: true, data: { status: "QUEUED" } }, 202);
+    }
+    if (mode === "blank_job_id") {
+      return jsonResponse({ success: true, data: { jobId: "   " } }, 200);
+    }
+    if (mode === "malformed_json") {
+      return new Response("not-json", { status: 202 });
+    }
+    return jsonResponse({ success: true, data: { jobId: "11111111-1111-1111-1111-111111111111" } }, 202);
+  };
+
+  // 1. 202 missing jobId -> throws AND preserves pending key
+  await assert.rejects(
+    () => jobPollingMod.submitGenerationJobRequest({ payload, pendingRef, fetcher, createKey }),
+    /without a valid jobId/
+  );
+  assert.ok(pendingRef.current, "Pending idempotency entry must be preserved when jobId is missing");
+  assert.strictEqual(pendingRef.current.idempotencyKey, "idemp_test_1");
+
+  // 2. Retry with blank jobId -> reuses exact same Idempotency-Key & still preserves it
+  mode = "blank_job_id";
+  await assert.rejects(
+    () => jobPollingMod.submitGenerationJobRequest({ payload, pendingRef, fetcher, createKey }),
+    /without a valid jobId/
+  );
+  assert.strictEqual(pendingRef.current.idempotencyKey, "idemp_test_1");
+
+  // 3. Retry with malformed 202 body -> reuses exact same Idempotency-Key & still preserves it
+  mode = "malformed_json";
+  await assert.rejects(
+    () => jobPollingMod.submitGenerationJobRequest({ payload, pendingRef, fetcher, createKey }),
+    /without a valid jobId/
+  );
+  assert.strictEqual(pendingRef.current.idempotencyKey, "idemp_test_1");
+
+  // 4. Retry succeeds with valid jobId -> reuses idemp_test_1, returns jobId, and clears pendingRef
+  mode = "valid";
+  const returnedJobId = await jobPollingMod.submitGenerationJobRequest({
+    payload,
+    pendingRef,
+    fetcher,
+    createKey,
+  });
+  assert.strictEqual(returnedJobId, "11111111-1111-1111-1111-111111111111");
+  assert.strictEqual(pendingRef.current, null, "Pending key must be cleared only after valid jobId");
+  assert.deepStrictEqual(sentHeaders, ["idemp_test_1", "idemp_test_1", "idemp_test_1", "idemp_test_1"]);
+
+  // 5. Next distinct submission allocates a fresh Idempotency-Key
+  const nextJobId = await jobPollingMod.submitGenerationJobRequest({
+    payload: { ...payload, topic: "Modified Topic" },
+    pendingRef,
+    fetcher,
+    createKey,
+  });
+  assert.strictEqual(nextJobId, "11111111-1111-1111-1111-111111111111");
+  assert.strictEqual(sentHeaders[4], "idemp_test_2");
+});

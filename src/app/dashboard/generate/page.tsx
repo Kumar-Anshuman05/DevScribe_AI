@@ -11,6 +11,10 @@ import {
   validateGenerationFormInput,
   buildGenerationJobPayload,
 } from "@/lib/forms/generationForm";
+import {
+  submitGenerationJobRequest,
+  type PendingIdempotencyEntry,
+} from "@/lib/jobs/jobPolling";
 
 export default function GenerateStudioPage() {
   const router = useRouter();
@@ -27,7 +31,7 @@ export default function GenerateStudioPage() {
   const [frameworksInput, setFrameworksInput] = useState("");
   const [additionalGuidelines, setAdditionalGuidelines] = useState("");
 
-  const pendingSubmissionRef = useRef<{ payloadKey: string; idempotencyKey: string } | null>(null);
+  const pendingSubmissionRef = useRef<PendingIdempotencyEntry | null>(null);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -52,39 +56,13 @@ export default function GenerateStudioPage() {
     setErrorMessage(null);
 
     const payload = buildGenerationJobPayload(formValues);
-    const payloadKey = JSON.stringify(payload);
-
-    // Reuse the same Idempotency-Key when retrying an identical failed submission (e.g., 503 dispatch retry)
-    const idempotencyKey =
-      pendingSubmissionRef.current?.payloadKey === payloadKey
-        ? pendingSubmissionRef.current.idempotencyKey
-        : `idemp_${crypto.randomUUID()}`;
-    pendingSubmissionRef.current = { payloadKey, idempotencyKey };
 
     try {
-      const response = await fetch("/api/v1/jobs", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Idempotency-Key": idempotencyKey,
-        },
-        body: JSON.stringify(payload),
+      const jobId = await submitGenerationJobRequest({
+        payload,
+        pendingRef: pendingSubmissionRef,
       });
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(data.error?.message || "Failed to submit generation job.");
-      }
-
-      pendingSubmissionRef.current = null;
-
-      const jobId = data.data?.jobId;
-      if (jobId) {
-        router.push(`/dashboard/jobs/${jobId}`);
-      } else {
-        router.push("/dashboard");
-      }
+      router.push(`/dashboard/jobs/${jobId}`);
     } catch (err: any) {
       setErrorMessage(err.message || "An unexpected error occurred.");
       setIsSubmitting(false);
