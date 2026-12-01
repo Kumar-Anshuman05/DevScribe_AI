@@ -3,6 +3,7 @@ import prisma from "@/lib/prisma";
 import { authenticateApiKey } from "./apiKey";
 import { createClient } from "@/lib/supabase/server";
 import { ApiError } from "@/lib/api/error";
+import { syncAuthenticatedUserRecord } from "@/lib/profile/profileService";
 
 export interface ResolvedAuth {
   userId: string;
@@ -46,12 +47,8 @@ export async function resolveUserAuth(
     } = await supabase.auth.getUser();
 
     if (user && !error) {
-      // Ensure user record exists in Prisma DB
-      await prisma.user.upsert({
-        where: { id: user.id },
-        update: { email: user.email || "" },
-        create: { id: user.id, email: user.email || "" },
-      });
+      // Ensure user record exists in Prisma DB without overwriting saved display name
+      await syncAuthenticatedUserRecord(user, prisma);
       return { userId: user.id, apiKeyId: null };
     }
   } catch {

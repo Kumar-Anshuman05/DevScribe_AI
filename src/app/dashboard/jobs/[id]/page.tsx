@@ -355,6 +355,13 @@ export default function JobTelemetryPage({ params }: { params: Promise<{ id: str
             style={{ width: `${safeProgress}%` }}
           />
         </div>
+
+        {!isTerminal && (
+          <p className="text-xs text-muted-foreground">
+            Executing durably in the background via Inngest and persisted in PostgreSQL — you can close
+            this tab or sign out and return later from Job History to view completion.
+          </p>
+        )}
       </Card>
 
       {/* 5-Agent Pipeline Nodes */}
